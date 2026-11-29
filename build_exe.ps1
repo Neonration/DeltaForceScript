@@ -1,52 +1,77 @@
-# Build a single-file exe (portable Python inside, heavy deps installed on first run)
-# Usage: powershell -ExecutionPolicy Bypass -File build_exe.ps1
-# NOTE: keep this file ASCII-only. Windows PowerShell 5 reads .ps1 as ANSI and
-#       mangles UTF-8 comments/strings, which breaks parsing.
-param([switch]$NoInstall)
+# Build the online-bootstrap EXE with a bundled Python runtime.
+# Keep this file ASCII-only for Windows PowerShell 5 compatibility.
+param([switch]$NoInstall, [string]$Version = "2026.11.29.1")
 
 $ErrorActionPreference = "Stop"
-Set-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$py = ".\.venv\Scripts\python.exe"
-if (-not (Test-Path $py)) { throw "venv not found: create .venv and install deps first" }
+$ProgressPreference = "SilentlyContinue"
+$projectRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
+Set-Location -LiteralPath $projectRoot
+$py = Join-Path $projectRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $py)) { throw "Create a Python 3.11 .venv first." }
+if ($Version -notmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}\.\d{1,4}$') { throw "Version must have four numeric components." }
 
-# 1) payload check: portable python + pip bootstrap
-$zip = "packaging\python-3.11.9-embed-amd64.zip"
-if (-not (Test-Path $zip)) {
-    Write-Host "[build] downloading portable Python 3.11.9 ..."
-    New-Item -ItemType Directory -Force -Path packaging | Out-Null
-    Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip" -OutFile $zip -UseBasicParsing
+$packaging = Join-Path $projectRoot "packaging"
+New-Item -ItemType Directory -Force -Path $packaging | Out-Null
+$zip = Join-Path $packaging "python-3.11.9-embed-amd64.zip"
+if (-not (Test-Path -LiteralPath $zip)) {
+    Write-Host "[build] downloading official portable Python 3.11.9 ..."
+    Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip" -OutFile "$zip.download" -UseBasicParsing
+    Move-Item -LiteralPath "$zip.download" -Destination $zip
 }
-if (-not (Test-Path "packaging\bootstrap\pip")) {
-    Write-Host "[build] preparing pip bootstrap ..."
-    & $py -m pip install --target "packaging\bootstrap" --no-warn-script-location --upgrade pip setuptools wheel -i https://pypi.tuna.tsinghua.edu.cn/simple
+& $py -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; assert {'python.exe','python311.dll','python311.zip','LICENSE.txt'} <= set(z.namelist())" $zip
+if ($LASTEXITCODE -ne 0) { throw "Portable Python archive validation failed." }
+
+$bootstrap = Join-Path $packaging "bootstrap"
+if (-not (Test-Path -LiteralPath (Join-Path $bootstrap "pip"))) {
+    & $py -m pip install --target $bootstrap --no-warn-script-location pip setuptools wheel
+    if ($LASTEXITCODE -ne 0) { throw "pip bootstrap installation failed." }
 }
 
-# 2) collect the source files shipped inside the exe (never .venv / runtime)
-$app = "packaging\app"
-if (Test-Path $app) { Remove-Item $app -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $app | Out-Null
-$files = @("main_gui.py", "page_flow.py", "gui_monitor.py", "window_capture.py",
-           "region_selector.py", "requirement.txt", "regions_2k.json")
-foreach ($f in $files) {
-    if (Test-Path $f) { Copy-Item $f $app }
+# Use the launcher's explicit allowlist, never local settings or model caches.
+$fileJson = & $py -c "import json,launcher; print(json.dumps(launcher.SOURCE_FILES))"
+if ($LASTEXITCODE -ne 0) { throw "Could not read launcher source manifest." }
+$files = $fileJson | ConvertFrom-Json
+$app = [IO.Path]::GetFullPath((Join-Path $packaging "app"))
+if (-not $app.StartsWith($projectRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe payload path." }
+if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force }
+New-Item -ItemType Directory -Path $app | Out-Null
+foreach ($file in $files) {
+    $source = Join-Path $projectRoot $file
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing payload file: $file" }
+    Copy-Item -LiteralPath $source -Destination (Join-Path $app $file)
 }
-Write-Host ("[build] source copy: {0} files" -f (Get-ChildItem $app).Count)
 
-# 3) install pyinstaller into .venv only
 if (-not $NoInstall) {
-    & $py -m pip install --upgrade pyinstaller -i https://pypi.tuna.tsinghua.edu.cn/simple
+    & $py -m pip install "pyinstaller==6.22.3"
+    if ($LASTEXITCODE -ne 0) { throw "PyInstaller installation failed." }
 }
 
-# 4) build the single-file exe
+$versionTuple = $Version.Replace('.', ', ')
+$versionFile = Join-Path $packaging "version_info.txt"
+@"
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=($versionTuple), prodvers=($versionTuple), mask=0x3f,
+                   flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[StringFileInfo([StringTable('040904B0', [
+    StringStruct('CompanyName', 'Neonration'),
+    StringStruct('FileDescription', 'DeltaForceScript Launcher'),
+    StringStruct('FileVersion', '$Version'),
+    StringStruct('ProductName', 'DeltaForceScript'),
+    StringStruct('ProductVersion', '$Version'),
+    StringStruct('OriginalFilename', 'DeltaForceScript.exe')
+  ])]), VarFileInfo([VarStruct('Translation', [1033, 1200])])]
+)
+"@ | Set-Content -LiteralPath $versionFile -Encoding ASCII
+
+$exe = Join-Path $projectRoot "dist\DeltaForceScript.exe"
+if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
 & $py -m PyInstaller --noconfirm --clean --onefile --console --name DeltaForceScript `
-    --add-data "packaging\python-3.11.9-embed-amd64.zip;payload" `
-    --add-data "packaging\bootstrap;payload\bootstrap" `
-    --add-data "packaging\app;payload\app" `
+    --version-file $versionFile `
+    --add-data "$zip;payload" `
+    --add-data "$bootstrap;payload\bootstrap" `
+    --add-data "$app;payload\app" `
     launcher.py
-
-if (Test-Path "dist\DeltaForceScript.exe") {
-    $mb = [math]::Round((Get-Item "dist\DeltaForceScript.exe").Length / 1MB, 1)
-    Write-Host ("[build] done: dist\DeltaForceScript.exe ({0} MB)" -f $mb)
-} else {
-    throw "build failed, see the PyInstaller output above"
-}
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Build output is missing." }
+Write-Host ("[build] done: {0} ({1} MB)" -f $exe, [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 1))
+Get-FileHash -LiteralPath $exe -Algorithm SHA256

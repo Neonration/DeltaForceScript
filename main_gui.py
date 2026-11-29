@@ -1892,7 +1892,8 @@ def main():
         ocr = create_ocr(base_dir)
     except Exception as e:
         logger.error(f"OCR 初始化失败，程序退出: {e}", exc_info=True)
-        return
+        win_cap.stop()
+        raise SystemExit(1)
 
     window = MonitorWindow()
     user_cfg_path = os.path.join(base_dir, USER_CONFIG_FILE)
@@ -1922,6 +1923,10 @@ def main():
     window.add_log("程序已启动")
     window.add_log("点击 [开始] 按钮启动监控")
     script_thread = None
+
+    def on_worker_finished():
+        if not window.is_running:
+            window.start_btn.setEnabled(True)
     
     def on_start():
         nonlocal script_thread
@@ -1941,6 +1946,7 @@ def main():
         script_thread.status_updated.connect(lambda s: window.add_log(s))
         script_thread.timer_updated.connect(lambda m, s: window.update_timer(m, s))
         script_thread.task_completed.connect(lambda: window.on_complete())
+        script_thread.finished.connect(on_worker_finished)
 
         script_thread.start()
     
@@ -1954,8 +1960,8 @@ def main():
     
     def on_stop():
         if script_thread and script_thread.isRunning():
+            window.start_btn.setEnabled(False)
             script_thread.stop()
-            script_thread.wait()
     
     def on_preview():
         frame = win_cap.capture()

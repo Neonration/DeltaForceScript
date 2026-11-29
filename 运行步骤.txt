@@ -1,7 +1,20 @@
 Neonration 公开改进版：先阅读 README.md 和 使用说明.md。
 基于 xiaofeng1023/DeltaForceScript，原型来源 BugNotFoundX/DeltaForceScript。
 
-NVIDIA GPU 路线（项目根目录 PowerShell，需安装 64 位 Python 3.11）：
+EXE 在线初始化版 v2026.11.29.1：
+https://github.com/Neonration/DeltaForceScript/releases/download/v2026.11.29.1/DeltaForceScript-2026.11.29.1-win64.exe
+放进独立可写文件夹后双击。内置 Python 3.11.9，无需系统 Python。
+首次联网安装较大的依赖，首次打开界面还会下载 OCR 模型；之后复用 runtime。
+EXE 未做数字签名，普通启动会请求管理员权限。GPU 失败时尝试 CPU，CPU 性能未全面实机验收。
+在 EXE 所在文件夹打开 PowerShell：
+.\DeltaForceScript-2026.11.29.1-win64.exe --install-only
+.\DeltaForceScript-2026.11.29.1-win64.exe --check
+前者仅安装和检查依赖，不打开界面或下载模型；后者只检查已有环境，失败返回非零退出码。
+升级前关闭旧程序，将新版放在同一文件夹，启动新版；个人参数和区域标定保留。
+首次安装实机验证仍在进行，当前已通过离线模拟。安装细节查看 install.log。
+EXE 用户校准命令：.\runtime\python\python.exe region_selector.py
+
+源码 NVIDIA GPU 路线（项目根目录 PowerShell，需安装 64 位 Python 3.11）：
 py -3.11 -m venv .venv
 .\start.bat
 
@@ -15,7 +28,9 @@ CPU 路线不要运行 start.bat，它会重新尝试安装 GPU 版。
 手动选好关注商品后，停在「我的关注」页并勾选「仅在我的关注页抢购」。
 注意：仅关注模式不检查界面价格上限，也不重新按赛季、品阶、成色筛选。
 最后5秒可提前进入购买页，等待解锁后才确认；运行中会移动鼠标。
+可手动开启「小窗」查看状态和倒计时，点击「展开」或「停止」；不会自动强制缩小。
+F8 是全局停止键，不是连点或购买快捷键；若界面提示注册失败，请使用窗口内「停止」。
 代码更新后彻底关闭并重新打开程序，停止/开始不会加载新代码。
 
-离线测试（不点击游戏）：
+源码离线测试共 98 项通过，包含小窗/F8 与启动器验证（不点击游戏，EXE 不包含测试文件）：
 .\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests

@@ -4,16 +4,110 @@
 # @Description: PyQt6 GUI 监控窗口
 
 import logging
+import ctypes
+import sys
+from ctypes import wintypes
 from datetime import datetime
 
 from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                              QLabel, QPushButton, QGroupBox, QTextEdit,
                              QSpinBox, QDoubleSpinBox, QCheckBox, QDialog, QComboBox,
-                             QLineEdit)
-from PyQt6.QtCore import Qt, pyqtSignal, QObject
+                             QLineEdit, QApplication)
+from PyQt6.QtCore import Qt, pyqtSignal, QObject, QEvent, QTimer
 from PyQt6.QtGui import QFont, QImage, QPixmap
 
 logger = logging.getLogger(__name__)
+
+STOP_HOTKEY_ID = 0x4DF8
+WM_HOTKEY = 0x0312
+MOD_NOREPEAT = 0x4000
+VK_F8 = 0x77
+
+
+def _hotkey_api():
+    if sys.platform != "win32":
+        return None
+    api = ctypes.WinDLL("user32", use_last_error=True)
+    api.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+    api.RegisterHotKey.restype = wintypes.BOOL
+    api.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    api.UnregisterHotKey.restype = wintypes.BOOL
+    return api
+
+
+class CompactMonitor(QWidget):
+    """同一监控器的小窗，只显示状态并转发按钮，不拥有工作线程。"""
+    def __init__(self, monitor):
+        super().__init__(monitor, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setWindowTitle("Delta Force 小窗")
+        self._monitor = monitor
+        self.setFixedSize(280, 146)
+        self._drag_offset = None
+        self.setStyleSheet("""
+            QWidget { background: #FAFAFA; color: #202124; font-family: "微软雅黑"; }
+            QPushButton { background: #E4E9EE; color: #202124; border: 1px solid #BCC6D0;
+                          border-radius: 4px; padding: 5px 9px; }
+            QPushButton:disabled { color: #777777; background: #EEEEEE; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(3)
+        header = QHBoxLayout()
+        title = QLabel("Delta Force · 拖动小窗")
+        title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        header.addWidget(title)
+        header.addStretch()
+        self.expand_btn = QPushButton("展开")
+        self.expand_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.expand_btn.clicked.connect(monitor.expand_window)
+        header.addWidget(self.expand_btn)
+        layout.addLayout(header)
+        controls = QHBoxLayout()
+        self.timer_label = QLabel("--分--秒")
+        self.timer_label.setFont(QFont("微软雅黑", 20, QFont.Weight.Bold))
+        self.timer_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        controls.addWidget(self.timer_label, 1)
+        self.stop_btn = QPushButton("停止")
+        self.stop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.stop_btn.setStyleSheet("QPushButton {background:#C62828; color:white;}"
+                                   "QPushButton:disabled {background:#EEEEEE; color:#777777;}")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(monitor.on_stop_clicked)
+        controls.addWidget(self.stop_btn)
+        layout.addLayout(controls)
+        self.status_label = QLabel("就绪")
+        self.status_label.setWordWrap(True)
+        self.status_label.setFixedHeight(36)
+        self.status_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        layout.addWidget(self.status_label)
+        self.hotkey_label = QLabel()
+        self.hotkey_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        layout.addWidget(self.hotkey_label)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def closeEvent(self, event):
+        if not self._monitor._closing:
+            self._monitor.expand_window()
+        event.accept()
 
 # 目标赛季可选列表。文字必须与游戏「筛选 → 赛季」下拉里的显示**逐字一致**，
 # 脚本是按 OCR 到的文字去匹配并点击的；下拉框仍是可编辑的，名单里没有的赛季
@@ -41,6 +135,13 @@ class MonitorWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.controller = ScriptController()
+        self.compact_window = None
+        self._expanded_geometry = None
+        self._compact_positioned = False
+        self._hotkey_registered = False
+        self._hotkey_hwnd = None
+        self._hotkey_user32 = None
+        self._closing = False
         
         # 状态变量
         self.is_running = False
@@ -72,6 +173,9 @@ class MonitorWindow(QMainWindow):
         self.market_open_time = "08:00"       # 市场开市时间（需晚于关闭时间）
         
         self.init_ui()
+        self.compact_window = CompactMonitor(self)
+        self._register_stop_hotkey()
+        QApplication.instance().aboutToQuit.connect(self._cleanup_monitor)
         
     def init_ui(self):
         """初始化UI"""
@@ -108,7 +212,15 @@ class MonitorWindow(QMainWindow):
         tip_label.setFont(tip_font)
         tip_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tip_label.setStyleSheet("color: #888888; padding-bottom: 6px;")
-        main_layout.addWidget(tip_label)
+        tip_layout = QHBoxLayout()
+        tip_layout.addWidget(tip_label, 1)
+        self.compact_btn = QPushButton("小窗")
+        self.compact_btn.clicked.connect(self.show_compact)
+        tip_layout.addWidget(self.compact_btn)
+        main_layout.addLayout(tip_layout)
+        self.hotkey_label = QLabel()
+        self.hotkey_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        main_layout.addWidget(self.hotkey_label)
         
         # ========== 状态信息组 ==========
         status_group = QGroupBox("运行状态")
@@ -584,6 +696,7 @@ class MonitorWindow(QMainWindow):
             }
             QWidget {
                 font-family: "微软雅黑";
+                color: #202124;
             }
         """)
         
@@ -603,6 +716,7 @@ class MonitorWindow(QMainWindow):
             self.status_label.setStyleSheet("color: #F44336; padding: 5px;")
         else:
             self.status_label.setStyleSheet("color: #757575; padding: 5px;")
+        self._sync_compact()
     
     def update_timer(self, minutes, seconds):
         """更新倒计时"""
@@ -618,6 +732,90 @@ class MonitorWindow(QMainWindow):
                 self.timer_label.setStyleSheet("color: #00BCD4; padding: 20px;")
         except:
             pass
+        self._sync_compact()
+
+    def _sync_compact(self):
+        if self.compact_window is None:
+            return
+        small = self.compact_window
+        small.status_label.setText(self.status)
+        small.status_label.setToolTip(self.status)
+        small.timer_label.setText(f"{self.minutes}分{self.seconds}秒")
+        urgent = self.minutes == "0" and self.seconds.isdigit() and int(self.seconds) <= 5
+        small.timer_label.setStyleSheet("color: #C62828;" if urgent else "color: #006878;")
+        small.stop_btn.setEnabled(self.is_running)
+
+    def show_compact(self):
+        if self.compact_window is None or self.compact_window.isVisible():
+            return
+        if self.isMinimized():
+            self.hide()
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self._expanded_geometry = self.saveGeometry()
+        self._sync_compact()
+        if not self._compact_positioned:
+            available = self.screen().availableGeometry()
+            self.compact_window.move(available.left() + 16, available.top() + 16)
+            self._compact_positioned = True
+        self.hide()
+        self.compact_window.show()  # WA_ShowWithoutActivating keeps the game focused.
+
+    def expand_window(self):
+        if self.compact_window is None:
+            return
+        self.compact_window.hide()
+        if self._expanded_geometry is not None:
+            self.restoreGeometry(self._expanded_geometry)
+        self.show()
+
+    def _register_stop_hotkey(self):
+        try:
+            self._hotkey_user32 = _hotkey_api()
+            if self._hotkey_user32 is None:
+                raise RuntimeError("当前平台不支持 Windows 全局快捷键")
+            self._hotkey_hwnd = int(self.winId())
+            self._hotkey_registered = bool(self._hotkey_user32.RegisterHotKey(
+                self._hotkey_hwnd, STOP_HOTKEY_ID, MOD_NOREPEAT, VK_F8))
+            if not self._hotkey_registered:
+                raise RuntimeError(f"注册失败，可能被其他程序占用（错误 {ctypes.get_last_error()}）")
+            message, color = "F8 全局停止已启用", "#246C36"
+        except Exception as exc:
+            message, color = "F8 不可用，请点击停止", "#B71C1C"
+            self.add_log(f"⚠️ {message}：{exc}")
+        for label in (self.hotkey_label, self.compact_window.hotkey_label):
+            label.setText(message)
+            label.setStyleSheet(f"color: {color}; font-size: 11px;")
+
+    def nativeEvent(self, event_type, message):
+        if (self._hotkey_registered
+                and bytes(event_type) in (b"windows_generic_MSG", b"windows_dispatcher_MSG")):
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == WM_HOTKEY and msg.wParam == STOP_HOTKEY_ID:
+                self.on_stop_clicked()
+                return True, 0
+        # PyQt6 6.9.1 的基类绑定在 Windows HWND 创建期间会崩溃；交回 Qt 原生处理。
+        return False, 0
+
+    def _cleanup_monitor(self):
+        self._closing = True
+        if self._hotkey_registered:
+            self._hotkey_user32.UnregisterHotKey(self._hotkey_hwnd, STOP_HOTKEY_ID)
+            self._hotkey_registered = False
+        if self.compact_window is not None:
+            self.compact_window.close()
+            self.compact_window.deleteLater()
+            self.compact_window = None
+
+    def closeEvent(self, event):
+        self.on_stop_clicked()
+        self._cleanup_monitor()
+        super().closeEvent(event)
+
+    def changeEvent(self, event):
+        if (event.type() == QEvent.Type.WindowStateChange and self.isMinimized()
+                and getattr(self, 'compact_window', None) is not None):
+            QTimer.singleShot(0, lambda: self.show_compact() if self.isMinimized() else None)
+        super().changeEvent(event)
     
     def on_delay_changed(self, value):
         """购买点击延迟变更"""
@@ -813,6 +1011,8 @@ class MonitorWindow(QMainWindow):
     
     def on_start_clicked(self):
         """开始按钮点击"""
+        if self.is_running:
+            return
         self.is_running = True
         self.is_paused = False
         self.start_btn.setEnabled(False)
@@ -841,6 +1041,8 @@ class MonitorWindow(QMainWindow):
     
     def on_stop_clicked(self):
         """停止按钮点击"""
+        if not self.is_running:
+            return
         self.is_running = False
         self.is_paused = False
         self.start_btn.setEnabled(True)
@@ -873,6 +1075,8 @@ class MonitorWindow(QMainWindow):
     def on_complete(self):
         """任务完成"""
         self.is_running = False
+        self.is_paused = False
+        self.pause_btn.setText("⏸ 暂停")
         self.start_btn.setEnabled(True)
         self.pause_btn.setEnabled(False)
         self.stop_btn.setEnabled(False)
