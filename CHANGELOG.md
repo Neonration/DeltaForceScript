@@ -4,6 +4,8 @@
 
 基于 [xiaofeng1023/DeltaForceScript](https://github.com/xiaofeng1023/DeltaForceScript) 的 `0bec13597c447b1fc4eb2e346f449464f23b2990`。原型来源为 [BugNotFoundX/DeltaForceScript](https://github.com/BugNotFoundX/DeltaForceScript)。
 
+**性能提醒：运行前建议限制游戏局外帧数。** 不限帧可能造成 GPU 高占用，拖慢截图和 OCR，让倒计时与确认响应滞后。本次排障中限帧后识别速度恢复；具体帧数按机器调整，给 GPU 留出处理余量。
+
 ### 购买流程
 
 - 将进入购买页与确认付款分开：最后五秒允许通过「公示中」进入，正秒期间等待，识别到解锁与有效价格后才确认。
