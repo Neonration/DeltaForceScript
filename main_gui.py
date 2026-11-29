@@ -9,7 +9,6 @@ import sys
 import re
 import json
 import time
-import random
 
 import numpy as np
 import ctypes
@@ -58,15 +57,10 @@ from page_flow import (
 import cv2
 from paddleocr import PaddleOCR
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QThread, pyqtSignal, Qt
 from PyQt6.QtGui import QImage, QPixmap
 import pydirectinput
 
-# pydirectinput 每次鼠标调用都会强制 sleep(PAUSE)（默认 0.1 秒），且 click() 内部还会
-# 先调一次 moveTo()，等于每次点击白等 0.2 秒。抢购窗口只有 1 秒，一轮购买（5 次购买 +
-# 8 次确认）光这里就要浪费 2.6 秒，因此直接关掉。出于反作弊考虑保留了原有的人类化
-# 抖动（CLICK_JITTER_PX），点击节奏完全由配置里的"购买点击延迟 / 点击间隔 / 点击次数"
-# 控制，不在这里额外加固定停顿
 pydirectinput.PAUSE = 0
 
 # ========== 全局常量 ==========
@@ -76,14 +70,15 @@ FAST_POLL_INTERVAL = 0.004
 MEDIUM_POLL_INTERVAL = 0.08
 # 准备阶段无页面跳转时的快速步进间隔（秒）
 PREPARE_FAST_INTERVAL = 0.04
-# 点击位置随机偏移范围（像素），避免每次点击坐标完全一致
-CLICK_JITTER_PX = 4
 # 原生点击按下保持时长（秒）：约半帧~1帧，防止 Unreal Engine Slate UI 同帧吞掉 0ms 点击
 CLICK_HOLD_SECONDS = 0.008
-# 视觉闭环检测：确认弹窗区域像素变化占比超过该阈值判定为「弹窗已弹出」
-VERIFY_POPUP_OPEN_RATIO = 0.14
-# 视觉闭环检测：确认弹窗区域相对初始背景差异回落到该阈值以内判定为「弹窗已关闭」
-VERIFY_POPUP_CLOSED_RATIO = 0.08
+VERIFY_POPUP_WAIT_SECONDS = 0.5   # 最后一次购买点击后，留出弹窗渲染时间
+VERIFY_PAGE_WAIT_SECONDS = 1.0   # 确认阶段无新帧或页面不明时的累计等待上限
+VERIFY_UNLOCK_WAIT_SECONDS = 8.0  # 提前五秒进入购买页，额外留出三秒渲染和识别余量
+VERIFY_RETRY_CACHE_SECONDS = 0.15  # 容忍首次点击未响应；不在长期无更新的旧画面上持续确认
+# shortcut: 购买页锚点按当前1920×1080布局校准；游戏布局变化时需重新核对。
+PURCHASE_TITLE_RECT_RATIO = (495 / 1920, 270 / 1080, 740 / 1920, 318 / 1080)
+PURCHASE_REMAINING_RECT_RATIO = (1125 / 1920, 625 / 1080, 1370 / 1920, 665 / 1080)
 # 防卡死：倒计时持续多少秒没有任何变化（含 OCR 完全读不到倒计时）即判定为界面卡死
 # 正常倒计时每秒都在变，因此不会误触发；只有页面真的卡住（如被弹窗遮挡）才会恢复
 SELF_HEAL_STALL_SECONDS = 5
@@ -92,7 +87,7 @@ SELF_HEAL_WARN_SECONDS = 5
 # "获得外观"结果页"跳过"按钮所在扫描区域（默认值取自 2K 屏的 2100,1140 - 2560,1320）
 SKIP_BUTTON_RECT_RATIO = (2100 / 2560, 1140 / 1440, 2560 / 2560, 1320 / 1440)
 # 脚本窗口的落点（相对主屏）
-WINDOW_LEFT_RATIO = 2300 / 2560
+WINDOW_LEFT_RATIO = 0.25
 WINDOW_TOP_RATIO = 375 / 1440
 # 倒计时剩余多少秒时点击刷新（修改后需同步 gui_monitor.py 中复选框的文案）
 REFRESH_TRIGGER_SECONDS = 5
@@ -237,8 +232,9 @@ COUNTDOWN_PIXEL_DELTA = 18          # 单像素灰度差超过它才算"这个�
 COUNTDOWN_CHANGED_RATIO = 0.005     # 变化像素占比 ≥0.5% 才认为数字变了（抗区域大小差异）
 COUNTDOWN_BIG_RATIO = 0.25          # 变化像素占比 ≥25% 视为整块画面更换，直接 OCR
 COUNTDOWN_CHANGE_MIN_GAP = 0.35     # 倒计时不可能比这更快地跳一格
+COUNTDOWN_CHANGE_MAX_GAP = 1.5      # 间隔过长可能漏过多次跳秒，必须重新识别
 COUNTDOWN_CONFIRM_AT = 3            # 数值到 3 秒时 OCR 校准一次
-COUNTDOWN_RESYNC_SECONDS = 3.0      # 这么久没 OCR 过就校准一次（只对剩余 10 秒内生效）
+COUNTDOWN_RESYNC_SECONDS = 3.0      # 所有画面分支都必须定期重新识别
 COUNTDOWN_RESYNC_FAST_SECONDS = 1.4
 COUNTDOWN_UNSTABLE_LIMIT = 3        # 连续这么多次"跳太快"就退回纯 OCR
 
@@ -249,6 +245,7 @@ class CountdownWatcher:
     update() 返回 (kind, total_seconds):
         ("value", n)     剩余 n 秒（OCR 权威值，或按跳秒本地递减得到；含归零瞬间 n=0）
         ("long", None)   倒计时按"天/小时"显示（市场还没开）
+        ("waiting", None) 刷新后等待画面稳定，不得使用旧值触发动作
         ("unknown", None) 区域里没有可识别的倒计时（可能已不在关注页）
     """
 
@@ -267,6 +264,7 @@ class CountdownWatcher:
         self._sig = None
         self._value = None
         self._last_change_at = 0.0
+        self._last_ocr_at = 0.0
         self._fast_hits = 0
         self.last_tick_perf = None
         self._refresh_sync_after = 0.0
@@ -278,12 +276,15 @@ class CountdownWatcher:
         解决刷新后榜首切换为另一件剩余秒数不同的商品时，像素差分误把新商品秒数
         当作旧商品 -1 秒递减的问题。
         """
+        self.reset()
         self._refresh_sync_after = time.perf_counter() + settle_seconds
-        self._fast_hits = 0
 
     def value(self):
         """最近一次确认的剩余秒数（None 表示还不知道）"""
         return self._value
+
+    def refresh_pending(self):
+        return self._refresh_sync_after > 0
 
     def tick_age(self):
         """距离最近一次跳秒过去了多少秒；未知返回 None"""
@@ -296,10 +297,10 @@ class CountdownWatcher:
         now_perf = time.perf_counter()
         if self._refresh_sync_after > 0 and now_perf >= self._refresh_sync_after:
             return True
-        if self._value is not None and self._value <= 10:
+        if self._value is not None:
             resync = (COUNTDOWN_RESYNC_FAST_SECONDS if self._value <= 3
                       else COUNTDOWN_RESYNC_SECONDS)
-            if time.time() - self._last_ocr_at > resync:
+            if now_perf - self._last_ocr_at >= resync:
                 return True
         return False
 
@@ -329,14 +330,13 @@ class CountdownWatcher:
         sig = self.signature(frame, region)
         now_perf = time.perf_counter()
 
-        # 刷新后等待回包期：稳定前暂维持旧值避免误判，到点后立即强制权威 OCR 同步新商品
+        # 刷新可能换掉目标，等待期间不发布旧商品的时间。
         if self._refresh_sync_after > 0:
             if now_perf < self._refresh_sync_after:
-                if self._value is not None:
-                    return ("value", self._value)
+                return ("waiting", None)
             else:
                 self._refresh_sync_after = 0.0
-                return self._read(read, sig, record_tick=False)
+                return self._read(read, sig)
 
         if not self.auto:
             return self._read(read, sig)
@@ -344,28 +344,20 @@ class CountdownWatcher:
             return ("unknown", None)
         if self._sig is None or self._value is None:
             return self._read(read, sig)
+        # 新帧也要遵守校时期限，否则连续像素变化会永久绕过 OCR。
+        if self.resync_due():
+            return self._read(read, sig)
 
         ratio = self._changed_ratio(sig, self._sig)
-        now = time.time()
+        now = now_perf
         if ratio < COUNTDOWN_CHANGED_RATIO:
-            resync = (COUNTDOWN_RESYNC_FAST_SECONDS if self._value <= 3
-                      else COUNTDOWN_RESYNC_SECONDS)
-            if self._value <= 10 and now - self._last_ocr_at > resync:
-                return self._read(read, sig)
             return ("value", self._value)
         if ratio >= COUNTDOWN_BIG_RATIO:
-            # 整块画面换了（切页面/弹窗/倒计时归零消失）：
-            # 若上一刻正是 1 秒且已持续 >0.25s，倒计时文字消失往往意味着刚刚归零解锁！
-            prev_val = self._value
-            prev_change = self._last_change_at
-            self._last_change_at = now
-            res = self._read(read, sig, record_tick=True)
-            if res[0] == "unknown" and prev_val == 1 and (now - prev_change) >= 0.25:
-                self.last_tick_perf = now_perf
-                return ("value", 0)
-            return res
+            return self._read(read, sig)
 
         gap = now - self._last_change_at
+        if gap > COUNTDOWN_CHANGE_MAX_GAP:
+            return self._read(read, sig)
         self._last_change_at = now
         if gap < COUNTDOWN_CHANGE_MIN_GAP:
             self._fast_hits += 1
@@ -378,17 +370,18 @@ class CountdownWatcher:
         nxt = self._value - 1
         self.last_tick_perf = now_perf
         if nxt < 0 or nxt == COUNTDOWN_CONFIRM_AT:
-            return self._read(read, sig, record_tick=True)
+            return self._read(read, sig)
         # 正常跳秒：本地递减（含 1->0 归零瞬间），零 OCR 延迟立即决策
         self._value = nxt
         self._sig = sig
         return ("value", nxt)
 
-    def _read(self, read, sig, record_tick: bool = False):
+    def _read(self, read, sig):
         """做一次 OCR 并更新缓存；读不到就清空状态交由调用方兜底"""
         prev_val = self._value
+        sampled_at = time.perf_counter()
         text = read() or ""
-        self._last_ocr_at = time.time()
+        self._last_ocr_at = sampled_at
         if "天" in text or "小时" in text:
             self._value = None
             self._sig = sig
@@ -398,8 +391,12 @@ class CountdownWatcher:
             self.reset()
             return ("unknown", None)
         total = int(match.group(1)) * 60 + int(match.group(2))
-        if record_tick or (prev_val is not None and total == prev_val - 1):
-            self.last_tick_perf = time.perf_counter()
+        if total != prev_val:
+            self.last_tick_perf = (
+                sampled_at if prev_val is not None and total == prev_val - 1
+                and sampled_at - self._last_change_at <= COUNTDOWN_CHANGE_MAX_GAP
+                else None)
+            self._last_change_at = sampled_at
         self._value = total
         self._sig = sig
         return ("value", total)
@@ -496,8 +493,8 @@ def _market_closed(now, close_text, open_text):
 def click_region_center(region: tuple, clicks=1, interval=0.05, hold=CLICK_HOLD_SECONDS):
     """点击区域的中心位置（原生 Win32 极速实现）"""
     left, top, right, bottom = region
-    center_x = (left + right) // 2 + random.randint(-CLICK_JITTER_PX, CLICK_JITTER_PX)
-    center_y = (top + bottom) // 2 + random.randint(-CLICK_JITTER_PX, CLICK_JITTER_PX)
+    center_x = (left + right) // 2
+    center_y = (top + bottom) // 2
     for i in range(clicks):
         fast_click(center_x, center_y, hold=hold, move=(i == 0))
         if i < clicks - 1 and interval > 0:
@@ -505,11 +502,11 @@ def click_region_center(region: tuple, clicks=1, interval=0.05, hold=CLICK_HOLD_
 
 
 def click_point(point: tuple, hold=CLICK_HOLD_SECONDS):
-    """在指定像素点附近随机抖动后点击"""
+    """在指定像素点点击"""
     x, y = point
     fast_click(
-        x + random.randint(-CLICK_JITTER_PX, CLICK_JITTER_PX),
-        y + random.randint(-CLICK_JITTER_PX, CLICK_JITTER_PX),
+        x,
+        y,
         hold=hold,
     )
 
@@ -663,6 +660,11 @@ class ScriptThread(QThread):
                 return frame, True
             self.status_updated.emit(
                 "⚠️ 长时间未捕获到游戏画面，请确认游戏窗口未最小化、屏幕未被锁定")
+        if age > 1.2:
+            self.timer_updated.emit("--", "--")
+            self.countdown.reset()
+            self.snipe_live = False
+            return None, False
         return frame, False
 
     def capture(self, max_cache_age: float = 1.2):
@@ -686,11 +688,13 @@ class ScriptThread(QThread):
 
     def click_region(self, region):
         """点击区域中心"""
-        click_region_center(region)
+        if self.is_running and not self.is_paused:
+            click_region_center(region)
 
     def click_point_at(self, point):
         """点击指定像素点"""
-        click_point(point)
+        if self.is_running and not self.is_paused:
+            click_point(point)
 
     def mark_progress(self):
         """标记"有进展"：重置防卡死计时，并清空"连续恢复无效"计数"""
@@ -753,6 +757,8 @@ class ScriptThread(QThread):
         再确认，没退出去就补按，最多 FOLLOW_EXIT_ATTEMPTS 次。
         """
         for attempt in range(FOLLOW_EXIT_ATTEMPTS):
+            if self.is_paused or not self.is_running:
+                return
             press_esc()
             time.sleep(FOLLOW_EXIT_WAIT_SECONDS)
             if not self._still_on_follow_page():
@@ -848,6 +854,22 @@ class ScriptThread(QThread):
             return roi, cl - pad, ct - pad
         return roi, cl, ct
 
+    @staticmethod
+    def _countdown_text_roi(roi):
+        """排除时间前的独立锁图标，防止它与分钟合并识别成 82分。"""
+        mask = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) > 140
+        columns = np.flatnonzero(mask.any(axis=0))
+        gaps = np.flatnonzero(np.diff(columns) > 3)
+        if gaps.size:
+            end = columns[gaps[0]]
+            rows = np.flatnonzero(mask[:, columns[0]:end + 1].any(axis=1))
+            # shortcut: 此轮已校准的字号下锁图标高15px；改变游戏缩放需重新核对。
+            if 8 <= end - columns[0] < 20 and rows[-1] - rows[0] >= 14:
+                start = max(0, int(columns[gaps[0] + 1]) - 3)
+                roi = cv2.copyMakeBorder(roi[:, start:], 0, 0, 7, 0,
+                                         cv2.BORDER_CONSTANT, value=roi[0, 0].tolist())
+        return roi
+
     def ocr_region(self, region, frame=None):
         """对指定区域做 OCR 识别，返回识别到的第一段文本"""
         if not region:
@@ -859,6 +881,8 @@ class ScriptThread(QThread):
         roi, _, _ = self._prepare_ocr_roi(frame, region)
         if roi is None or roi.size == 0:
             return ""
+        if region == self.selector.get_region("time"):
+            roi = self._countdown_text_roi(roi)
         res = self.ocr.predict(roi)
         if not res or not res[0]:
             return ""
@@ -866,6 +890,10 @@ class ScriptThread(QThread):
             texts = res[0]['rec_texts']
         except (KeyError, TypeError, IndexError):
             return ""
+        if region == self.selector.get_region("time"):
+            # 锁图标可能被识别成 1/0，不能拼到分钟数字前。
+            long_time = next((text for text in texts if "天" in text or "小时" in text), "")
+            return long_time or next((text for text in texts if COUNTDOWN_PATTERN.search(text)), "")
         return "".join(texts) if len(texts) > 1 else (texts[0] if texts else "")
 
     def ocr_region_items(self, region, frame=None):
@@ -1006,6 +1034,8 @@ class ScriptThread(QThread):
         region = self.selector.get_region("skip") or _rect_from_ratio(SKIP_BUTTON_RECT_RATIO)
         for content, center in self.ocr_region_boxes(region, frame):
             if "跳过" in content:
+                if self.is_paused or not self.is_running:
+                    return False
                 logger.info(f"[跳过] 检测到获得外观结果页，点击跳过 {center}")
                 self.status_updated.emit("⏭️ 检测到获得外观结果页，点击跳过")
                 click_point(center)
@@ -1051,12 +1081,19 @@ class ScriptThread(QThread):
         if frame is not None and self._try_skip_result_page(frame):
             self._reset_stall_timer()
             return
+        if self.is_paused or not self.is_running:
+            return
 
         if page == PAGE_FOLLOW:
             # 关注页：点刷新重排关注列表
             refresh_region = self.selector.get_region("refresh")
             if refresh_region:
                 click_region_center(refresh_region)
+                self.countdown.mark_refreshed()
+                self.timer_updated.emit("--", "--")
+                self.prechecked_price = None
+                self.buy_hovered = False
+                self.snipe_live = False
         elif page == PAGE_BROWSE:
             # 已在目标页（商品列表）：重置列表上下文，从头重新扫描
             self.flow.reset_prepare_context()
@@ -1146,162 +1183,213 @@ class ScriptThread(QThread):
         allowed, _ = self._evaluate_price_limit(cfg, frame=frame, silent_pass=False)
         return allowed
 
-    @staticmethod
-    def _verify_thumb_from_roi(roi):
-        """提取确认按钮区域的轻量灰度特征图（耗时 <0.05ms），用于实时感知弹窗弹出与闭合"""
-        if roi is None or roi.size == 0:
-            return None
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        return cv2.resize(gray, (96, 24), interpolation=cv2.INTER_AREA)
-
-    def _verify_diff_ratio(self, verify_region, base_thumb, allow_cached=False) -> float:
-        """抓取 verify 区域并计算相对基准图的显著变化像素比例"""
-        if base_thumb is None:
-            return 0.0
-        roi, _ = self.win_cap.grab_region(verify_region, allow_cached=allow_cached)
-        if roi is None:
-            return 0.0
-        cur = self._verify_thumb_from_roi(roi)
-        if cur is None:
-            return 0.0
-        delta = cv2.absdiff(cur, base_thumb)
-        _, mask = cv2.threshold(delta, 20, 255, cv2.THRESH_BINARY)
-        return float(np.count_nonzero(mask)) / mask.size
-
     def _prehover_buy_button(self, buy_region):
         """在开抢前提前将鼠标移至「购买」按钮上方悬停，预先激活 UE4/UE5 控件 Hover 态"""
+        if self.is_paused or not self.is_running:
+            return
         left, top, right, bottom = buy_region
-        hx = (left + right) // 2 + random.randint(-CLICK_JITTER_PX, CLICK_JITTER_PX)
-        hy = (top + bottom) // 2 + random.randint(-CLICK_JITTER_PX, CLICK_JITTER_PX)
+        hx = (left + right) // 2
+        hy = (top + bottom) // 2
         fast_move(hx, hy)
         self.hover_buy_pt = (hx, hy)
         self.buy_hovered = True
 
+    def _purchase_page_state(self, frame):
+        """同一画面确认购买页、返回列表/结果页或未知状态，不进行截图和输入。"""
+        self._purchase_seconds = None
+        if frame is None or frame.size == 0:
+            self._last_purchase_observation = {"frame": "missing"}
+            return "unknown"
+        height, width = frame.shape[:2]
+        title_region = tuple(int(size * ratio) for size, ratio in
+                             zip((width, height, width, height), PURCHASE_TITLE_RECT_RATIO))
+        remaining_region = tuple(int(size * ratio) for size, ratio in
+                                 zip((width, height, width, height), PURCHASE_REMAINING_RECT_RATIO))
+        batch = self.ocr_regions_batch([
+            ("purchase_title", title_region),
+            ("purchase_remaining", remaining_region),
+            ("verify", self.selector.get_region("verify")),
+            ("follow_count", get_region(self.selector, "follow_count")),
+            ("skip", self.selector.get_region("skip") or _rect_from_ratio(SKIP_BUTTON_RECT_RATIO)),
+        ], frame)
+        self._last_purchase_observation = {
+            name: "".join(text for text, *_ in items) for name, items in batch.items()
+        }
+        title = "".join(text for text, *_ in batch.get("purchase_title", ()))
+        on_purchase = "外观购买" in "".join(title.split())
+        remaining = "".join(text for text, *_ in batch.get("purchase_remaining", ()))
+        remaining = "".join(remaining.split())
+        countdown = re.fullmatch(r"(\d+)分([0-5]?\d)秒后解锁购买", remaining)
+        if countdown:
+            self._purchase_seconds = int(countdown[1]) * 60 + int(countdown[2])
+            if self._purchase_seconds > 0:
+                return "locked"
+        unlocked = self._purchase_seconds == 0
+        if "后解锁购买" in remaining and not unlocked:
+            return "pending" if on_purchase else "unknown"
+        # 标题可被监控窗遮住；刚解锁时右侧仍显示零秒，稍后才改为「剩余」。
+        if (unlocked
+                or re.search(r"剩余\s*[:：]?\s*\d+\s*(?:天|小时|分|秒)", remaining)):
+            price = "".join(text for text, *_ in batch.get("verify", ()))
+            price = "".join(price.split()).replace("，", ",").replace("．", ".")
+            amount = re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", price)
+            return "open" if amount and any(ch in "123456789" for ch in price) else "pending"
+        if on_purchase:
+            return "pending"
+        follow = "".join(text for text, *_ in batch.get("follow_count", ()))
+        skip = "".join(text for text, *_ in batch.get("skip", ()))
+        if FOLLOW_COUNT_PATTERN.search(follow) or "跳过" in skip:
+            return "closed"
+        return "unknown"
+
     def _buy_and_check(self, cfg, buy_region, verify_region, money_region,
                        last_money_check, base_frame=None):
-        """视觉闭环极速抢购执行器：高频探测购买 → 毫秒级识别弹窗切入确认 → 智能无损善后
-
-        核心优化：
-          1. 摒弃固定点 2 下购买就盲点确认的开环模式：持续高频点击「购买」覆盖整个倒计时归零窗口，
-             同时以 <0.3ms 的局部区域抓帧监测 verify 区域像素突变；**一旦确认弹窗出现，立即中断购买连击、
-             毫秒级切入「确认」连击**（既不会早停漏掉 0 秒解锁，也不会弹窗已出还在傻等 0.3s）。
-          2. 结合 CountdownWatcher 锁定的亚秒跳秒相位（tick_age），在预计归零解锁区间 [0.80s, 1.25s]
-             自动加密点击频率至 ~25ms/次，抢占服务器解锁后的第一帧。
-          3. 确认连击期间检测到弹窗已关闭后补 1 下保险即提前收工，省掉空点消耗的 1 秒+。
-          4. 智能善后：先单次批量识别 skip / follow_count / money；若确认弹窗已自动关闭且画面已在
-             「我的关注」页，**绝不乱按 ESC**（彻底修复以前每次抢完按 ESC 把自己踢出关注页浪费 5~8 秒的问题）。
-
-        Returns:
-            (是否成功, 最新的三角币字符串)
-        """
+        """进入购买页后等待解锁，每次确认前核对页面，再检查结算；未知结果返回 None。"""
+        if self.is_paused or not self.is_running:
+            return False, last_money_check
         t_start = time.perf_counter()
         tick_age_start = self.countdown.tick_age()
-
-        # 1) 采集点击前的确认按钮区域基准图（用于检测确认弹窗何时弹出、何时关闭）
-        base_thumb = None
-        if base_frame is not None and base_frame.size > 0:
-            base_thumb = self._verify_thumb_from_roi(self.frame_cut(base_frame, verify_region))
-        if base_thumb is None:
-            roi0, _ = self.win_cap.grab_region(verify_region, allow_cached=True)
-            base_thumb = self._verify_thumb_from_roi(roi0)
 
         if cfg['buy_click_delay'] > 0:
             precise_sleep(cfg['buy_click_delay'])
 
-        # 2) 阶段一：高频点击「购买」，实时侦测确认弹窗
+        # 公示最后五秒可进入购买页，此时按钮未变绿也必须停止入口点击。
         if self.buy_hovered and self.hover_buy_pt is not None:
             base_bx, base_by = self.hover_buy_pt
         else:
             bl, bt, br, bb = buy_region
-            base_bx = (bl + br) // 2 + random.randint(-CLICK_JITTER_PX, CLICK_JITTER_PX)
-            base_by = (bt + bb) // 2 + random.randint(-CLICK_JITTER_PX, CLICK_JITTER_PX)
+            base_bx = (bl + br) // 2
+            base_by = (bt + bb) // 2
 
         max_buy_clicks = max(1, int(cfg['buy_clicks']))
         cfg_buy_interval = float(cfg['buy_interval'])
         popup_opened = False
         popup_ms = None
         actual_buy_clicks = 0
+        logger.info("[抢购输入] 购买点=(%d,%d)，确认点=(%d,%d)，购买延迟=%.3fs，确认延迟=%.3fs",
+                    base_bx, base_by, (verify_region[0] + verify_region[2]) // 2,
+                    (verify_region[1] + verify_region[3]) // 2,
+                    cfg['buy_click_delay'], cfg['buy_to_verify_delay'])
 
         for i in range(max_buy_clicks):
-            # 微幅抖动保持在购买按钮内部，不丢失 UE4 Hover 焦点
-            bx = base_bx + random.randint(-2, 2)
-            by = base_by + random.randint(-2, 2)
+            if self.is_paused or not self.is_running:
+                return False, last_money_check
+            bx = base_bx
+            by = base_by
             fast_click(bx, by, hold=CLICK_HOLD_SECONDS, move=(i > 0 or not self.buy_hovered))
             actual_buy_clicks += 1
 
-            # 立即探测一次弹窗是否已经弹出
-            if self._verify_diff_ratio(verify_region, base_thumb) >= VERIFY_POPUP_OPEN_RATIO:
-                popup_opened = True
-                popup_ms = int((time.perf_counter() - t_start) * 1000)
-                break
-
-            if i >= max_buy_clicks - 1:
-                break
-
-            # 在预计的倒计时归零点附近（距跳秒 0.80s~1.25s）自动把探测间隔收紧到 <=25ms
-            cur_tick_age = self.countdown.tick_age()
-            if cur_tick_age is not None and 0.78 <= cur_tick_age <= 1.28:
-                step_wait = min(cfg_buy_interval, 0.025)
-            else:
-                step_wait = cfg_buy_interval
-
-            # 分片等待：等待期间每 ~8ms 探一次弹窗，弹窗一出一毫秒都不多等！
+            step_wait = VERIFY_POPUP_WAIT_SECONDS if i == max_buy_clicks - 1 else cfg_buy_interval
             wait_deadline = time.perf_counter() + step_wait
-            while time.perf_counter() < wait_deadline:
-                remain = wait_deadline - time.perf_counter()
-                precise_sleep(min(0.008, max(0.0, remain)))
-                if self._verify_diff_ratio(verify_region, base_thumb) >= VERIFY_POPUP_OPEN_RATIO:
+            while True:
+                if self.is_paused or not self.is_running:
+                    return False, last_money_check
+                state = self._purchase_page_state(self.capture())
+                if self.is_paused or not self.is_running:
+                    return False, last_money_check
+                if state in ("locked", "pending", "open"):
                     popup_opened = True
                     popup_ms = int((time.perf_counter() - t_start) * 1000)
                     break
+                remain = wait_deadline - time.perf_counter()
+                if remain <= 0:
+                    break
+                precise_sleep(min(0.008, remain))
             if popup_opened:
                 break
 
+        if not popup_opened:
+            self.status_updated.emit("未识别到购买页，本轮未点击确认")
+            return False, last_money_check
+
+        waiting_for_unlock = state in ("locked", "pending")
+        unlock_deadline = time.perf_counter() + VERIFY_UNLOCK_WAIT_SECONDS
         if cfg['buy_to_verify_delay'] > 0:
             precise_sleep(cfg['buy_to_verify_delay'])
 
-        # 3) 阶段二：极速连点「确认」，检测到弹窗闭合后补 1 下立即收工
+        # 3) 每次确认前重新识别页面，包含用户设定的确认延迟之后的第一次点击。
         vl, vt, vr, vb = verify_region
-        base_vx = (vl + vr) // 2 + random.randint(-CLICK_JITTER_PX, CLICK_JITTER_PX)
-        base_vy = (vt + vb) // 2 + random.randint(-CLICK_JITTER_PX, CLICK_JITTER_PX)
+        base_vx = (vl + vr) // 2
+        base_vy = (vt + vb) // 2
         cfg_verify_clicks = max(1, int(cfg['verify_clicks']))
-        # 若全程未检测到弹窗变化，仍保留最多 8 次兜底确认点击（防 verify 坐标微偏或半透明弹窗）
-        max_verify = cfg_verify_clicks if popup_opened else min(cfg_verify_clicks, 8)
         verify_interval = float(cfg['verify_interval'])
         actual_verify_clicks = 0
         popup_closed_early = False
+        wait_budget = VERIFY_PAGE_WAIT_SECONDS
+        last_locked_seconds = None
 
-        for i in range(max_verify):
-            vx = base_vx + random.randint(-2, 2)
-            vy = base_vy + random.randint(-2, 2)
+        while actual_verify_clicks < cfg_verify_clicks:
+            if self.is_paused or not self.is_running:
+                return False, last_money_check
+            sample_started = time.perf_counter()
+            # 首次输入前可复用静态整帧；重试仅接受很近的画面，避免旧页上盲点。
+            if actual_verify_clicks:
+                confirm_frame = self.capture(max_cache_age=VERIFY_RETRY_CACHE_SECONDS)
+            else:
+                confirm_frame = self.capture()
+            state = self._purchase_page_state(confirm_frame)
+            if self.is_paused or not self.is_running:
+                return False, last_money_check
+            if state == "closed":
+                logger.info("[确认结束] 当前画面已识别关注页或结果页，已发送确认%d次", actual_verify_clicks)
+                popup_closed_early = True
+                break
+            if state == "locked":
+                waiting_for_unlock = True
+                if time.perf_counter() >= unlock_deadline:
+                    self.status_updated.emit("⚠️ 购买页倒计时未解锁，已停止点击并保留画面")
+                    return None, ""
+                if self._purchase_seconds != last_locked_seconds:
+                    last_locked_seconds = self._purchase_seconds
+                    minutes, seconds = divmod(last_locked_seconds, 60)
+                    self.timer_updated.emit(str(minutes), str(seconds))
+                    self.status_updated.emit(f"已进入购买页，等待解锁：{last_locked_seconds}秒")
+                precise_sleep(FAST_POLL_INTERVAL)
+                continue
+            if state != "open":
+                if state == "pending":
+                    waiting_for_unlock = True
+                if waiting_for_unlock and not actual_verify_clicks:
+                    wait_budget = unlock_deadline - time.perf_counter()
+                else:
+                    wait_budget -= time.perf_counter() - sample_started
+                if wait_budget <= 0:
+                    self.status_updated.emit("⚠️ 确认阶段未能识别购买页，已停止点击并保留画面，本轮结果未确认")
+                    logger.warning("[确认等待超时] 已发送确认%d次，画面可用=%s，识别=%r，未按ESC",
+                                   actual_verify_clicks, confirm_frame is not None,
+                                   getattr(self, "_last_purchase_observation", {}))
+                    return None, ""
+                wait = min(FAST_POLL_INTERVAL, wait_budget)
+                precise_sleep(wait)
+                wait_budget -= wait
+                continue
+            vx = base_vx
+            vy = base_vy
+            if not actual_verify_clicks:
+                self.timer_updated.emit("0", "0")
+                self.status_updated.emit("购买页已解锁，开始确认")
+                if self.is_paused or not self.is_running:
+                    return False, last_money_check
+                wait_budget = VERIFY_PAGE_WAIT_SECONDS
+            # 已实际走到解锁确认，下一件即使只剩四秒也应重新开始。
+            self.last_total = 0
             fast_click(vx, vy, hold=0.007, move=True)
             actual_verify_clicks += 1
-
-            if i >= max_verify - 1:
-                break
-            if verify_interval > 0:
+            if actual_verify_clicks < cfg_verify_clicks and verify_interval > 0:
                 precise_sleep(verify_interval)
 
-            # 弹窗曾打开过、且已点满至少 2 次确认后，若 verify 区域已恢复回列表背景则说明弹窗已提交关闭
-            if popup_opened and i >= 1:
-                diff_now = self._verify_diff_ratio(verify_region, base_thumb)
-                if 0.0 < diff_now <= VERIFY_POPUP_CLOSED_RATIO:
-                    # 补最后 1 下安全点击后退出循环
-                    fast_click(base_vx, base_vy, hold=0.007, move=False)
-                    actual_verify_clicks += 1
-                    popup_closed_early = True
-                    break
-
+        if self.is_paused or not self.is_running:
+            return False, last_money_check
         burst_ms = int((time.perf_counter() - t_start) * 1000)
         tick_info = f"跳秒+{int(tick_age_start * 1000)}ms" if tick_age_start is not None else "首帧直触发"
-        popup_info = f"{popup_ms}ms检出弹窗" if popup_opened else "未检出弹窗变化(兜底点击)"
+        popup_info = f"{popup_ms}ms进入购买页"
         close_info = ", 弹窗闭合即停" if popup_closed_early else ""
         self.status_updated.emit(
             f"⚡ 抢购连击完成({burst_ms}ms | {tick_info} | 买×{actual_buy_clicks}[{popup_info}] "
             f"→ 确认×{actual_verify_clicks}{close_info})"
         )
 
-        # 4) 阶段三：智能无损善后（已在关注页则绝不乱按 ESC，避免自踢出关注页！）
+        # 4) 善后：截图或文字识别失败不能作为按 ESC 的依据。
         precise_sleep(POST_BUY_INITIAL_WAIT)
         post_frame = self.capture(max_cache_age=0.02)
         if post_frame is None:
@@ -1322,6 +1410,8 @@ class ScriptThread(QThread):
             follow_txt = "".join(t for t, *_ in batch.get("follow_count", ()))
             money_txt = "".join(t for t, *_ in batch.get("money", ()))
             now_money = extract_and_merge_digits(money_txt)
+            if self.is_paused or not self.is_running:
+                return False, last_money_check
 
             if skip_hit is not None:
                 logger.info(f"[抢购善后] 检测到获得外观结果页，点击跳过 {skip_hit}")
@@ -1331,22 +1421,28 @@ class ScriptThread(QThread):
                 now_money = extract_and_merge_digits(self.ocr_region(money_region))
             else:
                 on_follow = bool(FOLLOW_COUNT_PATTERN.search(follow_txt))
-                modal_still_open = (
-                    base_thumb is not None
-                    and self._verify_diff_ratio(verify_region, base_thumb, allow_cached=True)
-                    >= VERIFY_POPUP_OPEN_RATIO
-                )
-                if not on_follow or modal_still_open:
-                    # 只有弹窗仍卡在画面上或遮挡了关注页标识时，才按一次轻量 ESC 关闭弹窗
-                    logger.info("[抢购善后] 弹窗仍打开或未见关注标识，按 ESC 关闭遮挡层")
+                modal_frame, modal_is_new = self.capture_fresh()
+                modal_still_open = (modal_is_new
+                                    and self._purchase_page_state(modal_frame) == "open")
+                logger.info("[抢购善后] 关注文字=%r，余额文字=%r，新帧仍见确认按钮=%s",
+                            follow_txt, money_txt, modal_still_open)
+                if modal_still_open:
+                    if self.is_paused or not self.is_running:
+                        return False, last_money_check
+                    logger.info("[抢购善后] 新帧确认购买弹窗仍打开，按 ESC 关闭")
                     press_esc(wait=0.30)
-                    after_esc = self.capture(max_cache_age=0.05) or self.capture()
+                    after_esc = self.capture(max_cache_age=0.05)
+                    if after_esc is None:
+                        after_esc = self.capture()
                     if after_esc is not None and after_esc.size > 0:
                         self._try_skip_result_page(after_esc)
                     now_money = extract_and_merge_digits(self.ocr_region(money_region))
+                elif not on_follow:
+                    logger.info("[抢购善后] 未确认当前页面，保留画面等待重新识别")
         else:
-            press_esc(wait=0.30)
-            now_money = extract_and_merge_digits(self.ocr_region(money_region))
+            if self.is_paused or not self.is_running:
+                return False, last_money_check
+            logger.info("[抢购善后] 暂未取得结算画面，等待余额复核")
 
         # 5) 核对三角币余额：若首次读取已扣款立即判定成功；否则短等一次服务器结算刷新再复核
         now_money_int = _to_int(now_money)
@@ -1355,7 +1451,9 @@ class ScriptThread(QThread):
                    and now_money_int < last_money_int)
         if not success:
             precise_sleep(POST_BUY_SETTLE_SECONDS)
-            retry_frame = self.capture(max_cache_age=0.02) or self.capture()
+            retry_frame = self.capture(max_cache_age=0.02)
+            if retry_frame is None:
+                retry_frame = self.capture()
             retry_money = extract_and_merge_digits(self.ocr_region(money_region, retry_frame))
             if retry_money:
                 now_money = retry_money
@@ -1364,6 +1462,8 @@ class ScriptThread(QThread):
                            and now_money_int < last_money_int)
 
         self.status_updated.emit(f"当前三角币: {now_money or '未读到'}")
+        if now_money_int is None or last_money_int is None:
+            return None, now_money
         if success:
             self.status_updated.emit(f"✅ 购买成功！扣除三角币，当前: {now_money}")
         return success, now_money
@@ -1399,6 +1499,8 @@ class ScriptThread(QThread):
             while self.is_running:
                 while self.is_paused and self.is_running:
                     time.sleep(0.2)
+                if not self.is_running:
+                    break
 
                 cfg = self._get_config()
 
@@ -1439,9 +1541,10 @@ class ScriptThread(QThread):
                     continue
 
                 # === 抢购热路径：区分新帧与静止画面，彻底消除原版无新帧时误睡 300ms 的致命黑洞 ===
-                if self.phase == PHASE_SNIPE and self.snipe_live:
+                if self.phase == PHASE_SNIPE and (self.snipe_live or self.countdown.refresh_pending()):
                     frame, is_new = self.capture_fresh()
-                    if not is_new and not self.countdown.resync_due():
+                    # 校时只接收新帧，尤其不能重新识别刷新前缓存的「1秒」。
+                    if not is_new:
                         cd_val = self.countdown.value()
                         if cd_val is not None and cd_val <= 5:
                             precise_sleep(FAST_POLL_INTERVAL)
@@ -1465,6 +1568,9 @@ class ScriptThread(QThread):
                     logger.info(f"[页面] {self.last_page} -> {page}")
                     self.status_updated.emit(f"🖥️ 当前页面：{PAGE_NAMES.get(page, page)}")
                     self.last_page = page
+                    if page != PAGE_FOLLOW:
+                        self.timer_updated.emit("--", "--")
+                        self.countdown.reset()
                     self.mark_progress()
 
                 # -------------------- 抢购阶段 --------------------
@@ -1480,11 +1586,13 @@ class ScriptThread(QThread):
                                 and (cur_cd is None or cur_cd > 7)):
                             self.follow_sort_tries += 1
                             if self.flow.ensure_follow_sort(frame):
+                                self.mark_progress()
                                 self.follow_sort_tries = FOLLOW_SORT_TRY_LIMIT
                                 # 切换排序可能改变榜首商品，通知倒计时观察器与价格预审重同步
                                 self.countdown.mark_refreshed(0.20)
                                 self.prechecked_price = None
                                 self.buy_hovered = False
+                                continue
 
                         self.snipe_checked_once = True
                         if self._snipe_step(frame, cfg) == "empty":
@@ -1561,6 +1669,23 @@ class ScriptThread(QThread):
             self.status_updated.emit(f"错误: {str(e)}")
             logger.error("脚本运行错误", exc_info=True)
 
+    def _buy_button_ready(self, buy_region, frame, seconds) -> bool:
+        """接受可购买按钮，或最后五秒可提前进入购买页的「公示中」。"""
+        text = self.ocr_region(buy_region, frame)
+        label = "".join(text.split()).replace("，", ",").replace("．", ".")
+        early_entry = label == "公示中" and seconds is not None and 0 <= seconds <= REFRESH_TRIGGER_SECONDS
+        if not early_entry and (not label or any(word in label for word in ("公示", "解锁", "剩余", "已售", "不足"))):
+            return False
+        if not early_entry and label not in ("购买", "立即购买", "点击购买", "确认购买"):
+            amount = re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", label)
+            if not amount or not any(ch in "123456789" for ch in label):
+                return False
+        if self.is_paused or not self.is_running:
+            return False
+        logger.info("[购买按钮] 倒计时=%s，按钮文字=%r",
+                    f"{seconds}秒" if seconds is not None else f"未读到（上次{self.last_total}秒）", text)
+        return True
+
     def _snipe_step(self, frame, cfg) -> str:
         """执行一轮「我的关注」页抢购逻辑
 
@@ -1577,8 +1702,36 @@ class ScriptThread(QThread):
         self.snipe_live = False
         kind, total_seconds = self.countdown.update(
             frame, time_region, lambda: self.ocr_region(time_region, frame))
+        if self.is_paused or not self.is_running:
+            return "continue"
+        if kind == "value" and self.last_total is not None and total_seconds > self.last_total:
+            # 新一轮商品重新检查按钮、价格与悬停位置。
+            self.refreshed = False
+            self.buy_done = False
+            self.prechecked_price = None
+            self.buy_hovered = False
+
+        timer_disappeared = (kind == "unknown" and self.last_total is not None
+                             and self.last_total <= REFRESH_TRIGGER_SECONDS)
+        refresh_first = (kind == "value" and 1 < total_seconds <= REFRESH_TRIGGER_SECONDS
+                         and cfg['click_refresh_enabled'] and not self.refreshed)
+        ready = False
+        if (not self.buy_done and not refresh_first
+                and (timer_disappeared or (kind == "value" and total_seconds <= REFRESH_TRIGGER_SECONDS))):
+            ready = self._buy_button_ready(buy_region, frame, total_seconds)
+            if self.is_paused or not self.is_running:
+                return "continue"
+            if timer_disappeared and ready:
+                kind, total_seconds = "value", 0
+
+        if kind != "value":
+            self.timer_updated.emit("--", "--")
+        if kind == "waiting":
+            self.snipe_live = True
+            precise_sleep(FAST_POLL_INTERVAL)
+            return "continue"
         if kind == "long":
-            click_region_center(refresh_region)
+            self.click_region(refresh_region)
             self.countdown.mark_refreshed(0.25)
             self.prechecked_price = None
             self.buy_hovered = False
@@ -1587,6 +1740,8 @@ class ScriptThread(QThread):
             return "continue"
         if kind == "unknown":
             joined, _total = read_follow_count(self, self.selector, frame)
+            if self.is_paused or not self.is_running:
+                return "continue"
             if joined == 0:
                 if not cfg['follow_only']:
                     self.status_updated.emit("📭 关注列表已无商品")
@@ -1602,23 +1757,19 @@ class ScriptThread(QThread):
         self.snipe_live = True
         minutes, seconds = divmod(total_seconds, 60)
         self.timer_updated.emit(str(minutes), str(seconds))
+        if self.is_paused or not self.is_running:
+            return "continue"
 
-        # 剩余时间变大说明刷新出了新一轮商品，重置本轮所有抢购与预检状态
-        if self.last_total is not None and total_seconds > self.last_total:
-            self.refreshed = False
-            self.buy_done = False
-            self.prechecked_price = None
-            self.buy_hovered = False
-
-        if total_seconds != self.last_total:
+        # 按钮已启用推定的零秒不覆盖最后实读值，避免随后重读同一秒又被当成新商品。
+        if not timer_disappeared and total_seconds != self.last_total:
             self.mark_progress()
-        self.last_total = total_seconds
+            self.last_total = total_seconds
 
         # 1) 剩余 <= 5 秒时点击一次刷新，并标记刷新回包后强制 OCR 校准倒计时与重审价格
         if (total_seconds <= REFRESH_TRIGGER_SECONDS
-                and cfg['click_refresh_enabled'] and not self.refreshed):
+                and cfg['click_refresh_enabled'] and not self.refreshed and not ready):
             self.status_updated.emit(f"🔄 剩余{total_seconds}秒，点击刷新...")
-            click_region_center(refresh_region)
+            self.click_region(refresh_region)
             self.refreshed = True
             self.prechecked_price = None
             self.buy_hovered = False
@@ -1627,11 +1778,12 @@ class ScriptThread(QThread):
             precise_sleep(0.05)
             return "continue"
 
-        # 2) 刷新稳定后的空闲窗口（2s <= t <= 4s）：提前完成榜首商品价格预审 + 鼠标预悬停至购买钮！
-        #    这样进入 t <= 1s 抢购临界点时直接零 OCR、零移动延迟瞬间开火！
-        if 1 < total_seconds <= 4 and not self.countdown.resync_due():
+        # 入口暂未识别时预审价格；已可进入则直接核对价格并进入购买页。
+        if not ready and 1 < total_seconds <= 4 and not self.countdown.resync_due():
             if not cfg['follow_only'] and self.prechecked_price is None:
                 allowed, p_val = self._evaluate_price_limit(cfg, frame=frame, silent_pass=True)
+                if self.is_paused or not self.is_running:
+                    return "continue"
                 if p_val is not None or (allowed and not self.selector.get_region("price")):
                     self.prechecked_price = (allowed, p_val)
                     if allowed and p_val is not None:
@@ -1642,17 +1794,22 @@ class ScriptThread(QThread):
                 if self.prechecked_price is None or self.prechecked_price[0]:
                     self._prehover_buy_button(buy_region)
 
-        # 3) 剩余 1 秒及以内（含 0 秒瞬间）执行视觉闭环极速抢购
-        if total_seconds <= 1 and not self.buy_done:
+        # 进入购买页与确认付款分开：提前进入后由购买页的倒计时控制确认。
+        if ready:
+            allowed = self._price_within_limit(cfg, frame=frame)
+            if self.is_paused or not self.is_running:
+                return "continue"
             self.buy_done = True
-            if not self._price_within_limit(cfg, frame=frame):
-                click_region_center(refresh_region)
+            if not allowed:
+                self.click_region(refresh_region)
                 self.countdown.mark_refreshed(0.25)
                 self.prechecked_price = None
                 self.buy_hovered = False
                 self.mark_progress()
                 return "continue"
 
+            # 手动购买或上一轮延迟结算可能改变余额，每次进入前重新取本帧基准。
+            self.last_money_check = extract_and_merge_digits(self.ocr_region(money_region, frame))
             success, money_now = self._buy_and_check(
                 cfg, buy_region, verify_region, money_region,
                 self.last_money_check, base_frame=frame,
@@ -1661,6 +1818,8 @@ class ScriptThread(QThread):
             self.prechecked_price = None
             self.buy_hovered = False
             self.countdown.reset()
+            if self.is_paused or not self.is_running:
+                return "continue"
 
             if success:
                 self.consecutive_fail_count = 0
@@ -1674,18 +1833,18 @@ class ScriptThread(QThread):
                     self.task_completed.emit()
                     self.is_running = False
                     return "continue"
+            elif success is None:
+                self.status_updated.emit("⚠️ 购买结果未确认：未取得可靠结算，本轮不计入未扣款次数")
             else:
                 self.consecutive_fail_count += 1
                 self.status_updated.emit(
-                    f"⚠️ 未检测到扣款（连续未中签: {self.consecutive_fail_count}/{MAX_FAIL_COUNT}）"
+                    f"⚠️ 未检测到扣款（连续未扣款: {self.consecutive_fail_count}/{MAX_FAIL_COUNT}）"
                 )
                 if self.consecutive_fail_count >= MAX_FAIL_COUNT:
                     logger.warning(
-                        f"[抢购] 连续 {MAX_FAIL_COUNT} 轮未中签"
-                        "（随机抽选机制下属正常现象），继续等待下一轮，不改动页面")
+                        f"[抢购] 连续 {MAX_FAIL_COUNT} 轮未检测到扣款，继续等待下一轮")
                     self.status_updated.emit(
-                        f"ℹ️ 已连续 {MAX_FAIL_COUNT} 轮未中签，继续等待"
-                        "（随机抽选机制下属正常现象）")
+                        f"ℹ️ 已连续 {MAX_FAIL_COUNT} 轮未检测到扣款，继续等待")
                     self.consecutive_fail_count = 0
 
             self.mark_progress()
@@ -1722,6 +1881,7 @@ def main():
     base_dir = os.path.dirname(os.path.abspath(__file__))
 
     app = QApplication(sys.argv)
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     selector = RegionSelector()
     # 使用绝对路径，避免提权后工作目录变化导致找不到配置文件
     selector.load_regions_from_file(os.path.join(base_dir, "regions_2k.json"))
@@ -1753,11 +1913,11 @@ def main():
 
     window.controller.config_changed.connect(save_user_config)
     window.show()
-    # 移到屏幕右侧纵向居中。置顶窗口会和游戏画面叠加，必须避开所有已标定区域，
-    # 尤其是左下角的 follow_count（详见 WINDOW_LEFT_RATIO 处的说明）
-    screen = app.primaryScreen().geometry()
-    x = screen.x() + int(screen.width() * WINDOW_LEFT_RATIO)
-    y = screen.y() + int(screen.height() * WINDOW_TOP_RATIO)
+    # 当前关注模式的左下角关注数量和右侧倒计时均需保持无遮挡。
+    screen = app.primaryScreen().availableGeometry()
+    frame = window.frameGeometry()
+    x = screen.x() + min(int(screen.width() * WINDOW_LEFT_RATIO), max(0, screen.width() - frame.width()))
+    y = screen.y() + min(int(screen.height() * WINDOW_TOP_RATIO), max(0, screen.height() - frame.height()))
     window.move(x, y)
     window.add_log("程序已启动")
     window.add_log("点击 [开始] 按钮启动监控")

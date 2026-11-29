@@ -7,6 +7,8 @@
 
 import logging
 import time
+import weakref
+from threading import RLock
 from typing import Optional, Tuple
 
 import dxcam
@@ -46,16 +48,12 @@ class WindowCapture():
         self.max_buffer_len = max_buffer_len
         self._last_frame: Optional[np.ndarray] = None
         self._last_frame_ts: float = 0.0
+        self._capture_lock = RLock()
+        self._retired_camera = None
         self.camera = None
         self._create_camera()
 
     def _create_camera(self):
-        if self.camera is not None:
-            try:
-                if self.camera.is_capturing:
-                    self.camera.stop()
-            except Exception:
-                pass
         self.camera = dxcam.create(
             device_idx=self.device_idx,
             output_idx=self.output_idx,
@@ -76,21 +74,23 @@ class WindowCapture():
         Returns:
             (frame, is_new): 若有新帧返回 (frame, True)；无新帧返回 (self._last_frame, False)
         """
-        try:
-            frame = self.camera.grab()
-        except Exception as e:
-            logger.warning("DXGI 抓帧异常，尝试重建捕获实例: %s", e)
+        with self._capture_lock:
+            if self.camera is None and not self.reconnect():
+                return None, False
             try:
-                self._create_camera()
-            except Exception:
-                pass
-            return None, False
+                frame = self.camera.grab()
+            except Exception as e:
+                logger.warning("DXGI 抓帧异常，尝试重建捕获实例: %s", str(e))
+            else:
+                if frame is not None and frame.size > 0:
+                    self._last_frame = frame
+                    self._last_frame_ts = time.perf_counter()
+                    return frame, True
+                return self._last_frame, False
 
-        if frame is not None and frame.size > 0:
-            self._last_frame = frame
-            self._last_frame_ts = time.perf_counter()
-            return frame, True
-        return self._last_frame, False
+            # 离开 except 后异常栈才会放开 grab() 对旧相机的引用。
+            self.reconnect()
+            return None, False
 
     def capture(self, max_cache_age: float = 1.2) -> Optional[np.ndarray]:
         """抓取画面；若当前瞬间无新帧（桌面静止），复用近期缓存帧
@@ -98,61 +98,68 @@ class WindowCapture():
         解决同一毫秒内连续调用 capture()（如主循环截屏后紧接着 OCR 局部区域未传 frame）
         因 DXGI 无新帧返回 None 导致的识别失败问题。
         """
-        frame, is_new = self.capture_fresh()
-        if is_new:
-            return frame
-        if frame is not None and (time.perf_counter() - self._last_frame_ts) <= max_cache_age:
-            return frame
-        return None
+        with self._capture_lock:
+            frame, is_new = self.capture_fresh()
+            if is_new:
+                return frame
+            if frame is not None and (time.perf_counter() - self._last_frame_ts) <= max_cache_age:
+                return frame
+            return None
 
     def grab_region(self, region: Tuple[int, int, int, int],
                     allow_cached: bool = False,
                     max_cache_age: float = 0.5) -> Tuple[Optional[np.ndarray], bool]:
-        """极速抓取指定矩形区域 (left, top, right, bottom)
+        """保存完整桌面帧，再裁出指定矩形区域 (left, top, right, bottom)。
 
-        dxcam.grab(region=...) 只在 CPU 侧转换目标子区域像素，比整屏 2560x1440 拷贝快数十倍，
-        适合抢购点击连发期间以百赫兹频率监测确认弹窗或倒计时变化。
+        DXcam 0.0.5 的局部抓取也会消耗整屏更新，必须保留同帧其他区域供后续识别。
 
         Returns:
             (roi, is_new): 有新帧时返回 (roi, True)；无新帧时若 allow_cached 则从缓存裁剪返回 (roi, False)
         """
-        left, top, right, bottom = (int(v) for v in region)
-        try:
-            roi = self.camera.grab(region=(left, top, right, bottom))
-        except Exception:
-            roi = None
-        if roi is not None and roi.size > 0:
-            if self._last_frame is not None:
-                # 同步更新缓存帧对应区域，避免后续复用整帧缓存时该块陈旧
-                h, w = self._last_frame.shape[:2]
-                cl, ct = max(0, left), max(0, top)
-                cr, cb = min(w, right), min(h, bottom)
-                if cr - cl == roi.shape[1] and cb - ct == roi.shape[0]:
-                    self._last_frame[ct:cb, cl:cr] = roi
-                    self._last_frame_ts = time.perf_counter()
-            return roi, True
-        if allow_cached and self._last_frame is not None:
-            if (time.perf_counter() - self._last_frame_ts) <= max_cache_age:
-                h, w = self._last_frame.shape[:2]
-                cl, ct = max(0, left), max(0, top)
-                cr, cb = min(w, right), min(h, bottom)
-                if cr > cl and cb > ct:
-                    return self._last_frame[ct:cb, cl:cr], False
-        return None, False
+        with self._capture_lock:
+            left, top, right, bottom = (int(v) for v in region)
+            frame, is_new = self.capture_fresh()
+            if frame is None or frame.size == 0:
+                return None, False
+            if not is_new and (not allow_cached or self.last_frame_age() > max_cache_age):
+                return None, False
+            h, w = frame.shape[:2]
+            cl, ct = max(0, left), max(0, top)
+            cr, cb = min(w, right), min(h, bottom)
+            if cr <= cl or cb <= ct:
+                return None, False
+            return frame[ct:cb, cl:cr], is_new
 
     def last_frame_age(self) -> float:
         """距离最近一次成功抓到新帧的秒数；从未抓到过返回 inf"""
-        if self._last_frame is None:
-            return float("inf")
-        return time.perf_counter() - self._last_frame_ts
+        with self._capture_lock:
+            if self._last_frame is None:
+                return float("inf")
+            return time.perf_counter() - self._last_frame_ts
 
-    def reconnect(self):
-        """主动重建 DXGI 捕获器（应对全屏切换/锁屏恢复后的 ACCESS_LOST）"""
-        self._create_camera()
+    def reconnect(self) -> bool:
+        """释放当前 DXGI 捕获器并重建；若有其他持有者，则等下次抓帧重试。"""
+        with self._capture_lock:
+            self._last_frame = None
+            self._last_frame_ts = 0.0
+            if self.camera is not None:
+                # DXcam 0.0.5 按输出弱缓存相机，最后一个强引用消失时才会释放 DXGI。
+                self._retired_camera = weakref.ref(self.camera)
+                self.camera = None
+            if self._retired_camera is not None and self._retired_camera() is not None:
+                return False
+            try:
+                self._create_camera()
+            except Exception as e:
+                logger.warning("DXGI 捕获实例重建失败: %s", str(e))
+                return False
+            self._retired_camera = None
+            return True
 
     def stop(self):
-        if self.camera and self.camera.is_capturing:
-            self.camera.stop()
+        with self._capture_lock:
+            if self.camera and self.camera.is_capturing:
+                self.camera.stop()
     
 if __name__ == "__main__":
     logging.basicConfig(level=logging.DEBUG)

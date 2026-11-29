@@ -13,3 +13,14 @@ runtime/
 build/
 dist/
 *.spec
+
+# Local diagnostics, backups and personal settings
+backups/
+*.lnk
+regions_2k.before-*.json
+*.log
+.env
+.env.*
+!.env.example
+.pytest_cache/
+*.py[cod]

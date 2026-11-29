@@ -1,11 +1,20 @@
-管理员权限运行终端：
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -r requirement.txt
+Neonration 公开改进版：先阅读 README.md 和 使用说明.md。
+基于 xiaofeng1023/DeltaForceScript，原型来源 BugNotFoundX/DeltaForceScript。
+
+NVIDIA GPU 路线（项目根目录 PowerShell，需安装 64 位 Python 3.11）：
+py -3.11 -m venv .venv
+.\start.bat
+
+start.bat 会请求管理员权限并安装 GPU 依赖；首次需要联网。
+CPU 路线请使用 README.md 中的手动安装命令，之后直接运行：
 .\.venv\Scripts\python.exe main_gui.py
+CPU 路线不要运行 start.bat，它会重新尝试安装 GPU 版。
 
-注意：不要用 activate 之后的裸 pip / python，那样依赖会装进系统全局 Python，
-虚拟环境里依然缺包、程序起不来。
+当前 regions_2k.json 实际对应 1920×1080。先停止脚本、核对区域，再开始。
+手动选好关注商品后，停在「我的关注」页并勾选「仅在我的关注页抢购」。
+注意：仅关注模式不检查界面价格上限，也不重新按赛季、品阶、成色筛选。
+最后5秒可提前进入购买页，等待解锁后才确认；运行中会移动鼠标。
+代码更新后彻底关闭并重新打开程序，停止/开始不会加载新代码。
 
-也可以直接双击 start.bat：
-它会自动提权、缺 .venv 就创建、并用 .venv 自己的解释器把依赖装进虚拟环境，最后启动界面。
+离线测试（不点击游戏）：
+.\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests

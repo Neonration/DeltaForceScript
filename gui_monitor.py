@@ -103,7 +103,7 @@ class MonitorWindow(QMainWindow):
         main_layout.addWidget(title_label)
 
         # 小字提示
-        tip_label = QLabel("窗口已停在屏幕右侧，请勿拖到画面左侧")
+        tip_label = QLabel("请避开左下角关注数量和右侧倒计时")
         tip_font = QFont("微软雅黑", 9)
         tip_label.setFont(tip_font)
         tip_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -132,6 +132,7 @@ class MonitorWindow(QMainWindow):
         
         # 状态标签
         self.status_label = QLabel("状态: 就绪")
+        self.status_label.setWordWrap(True)
         self.status_label.setFont(QFont("微软雅黑", 12))
         self.status_label.setStyleSheet("color: #FF9800; padding: 5px;")
         status_layout.addWidget(self.status_label)
