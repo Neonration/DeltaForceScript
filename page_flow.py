@@ -157,7 +157,7 @@ WHEEL_DELTA = 120
 
 
 def get_region(selector, name: str):
-    """取区域坐标：优先用标定文件里的值，没标定则用内置默认值"""
+    """取区域坐标：优先用标定文件里的值，没标定则将 2560x1440 内置默认值映射到当前游戏视口"""
     region = None
     try:
         region = selector.get_region(name)
@@ -165,7 +165,13 @@ def get_region(selector, name: str):
         region = None
     if region:
         return tuple(region)
-    return DEFAULT_REGIONS[name]
+    default_rect = DEFAULT_REGIONS[name]
+    mapper = getattr(selector, "map_region", None)
+    if callable(mapper):
+        mapped = mapper(default_rect, base_size=(2560, 1440))
+        if mapped:
+            return tuple(mapped)
+    return default_rect
 
 
 def press_esc(wait: float = ACTION_WAIT):
@@ -304,6 +310,29 @@ class MarketFlow:
     def _region(self, name):
         return get_region(self.selector, name)
 
+    def _viewport_size(self):
+        vp_fn = getattr(self.selector, "get_viewport", None)
+        if callable(vp_fn):
+            vp = vp_fn()
+            if vp and len(vp) == 4 and vp[2] > 0 and vp[3] > 0:
+                return vp[2], vp[3]
+        return 2560, 1440
+
+    def _scale_2k_x(self, px: int) -> int:
+        vw, _ = self._viewport_size()
+        return max(1, int(round(px * vw / 2560.0)))
+
+    def _scale_2k_y(self, py: int) -> int:
+        _, vh = self._viewport_size()
+        return max(1, int(round(py * vh / 1440.0)))
+
+    def _move_cursor(self, x: int, y: int):
+        mover = getattr(self.ops, "move_point_to", None)
+        if callable(mover):
+            mover((int(x), int(y)))
+        else:
+            pydirectinput.moveTo(int(x), int(y))
+
     def _joined(self, name, frame):
         region = self._region(name)
         return "".join(text for text, _ in self.ops.ocr_region_boxes(region, frame))
@@ -324,7 +353,7 @@ class MarketFlow:
         光标不在目标控件上滚动无效。
         """
         left, top, right, bottom = self._region(region_name)
-        pydirectinput.moveTo((left + right) // 2, (top + bottom) // 2)
+        self._move_cursor((left + right) // 2, (top + bottom) // 2)
         time.sleep(0.15)
         return left, top, right, bottom
 
@@ -587,9 +616,10 @@ class MarketFlow:
         tags.sort()
 
         # 同一个商品项可能被识别成多个框，按纵向间距去重
+        min_gap = self._scale_2k_y(60)
         merged = []
         for y in tags:
-            if not merged or y - merged[-1] > 60:
+            if not merged or y - merged[-1] > min_gap:
                 merged.append(y)
         return merged
 
@@ -597,15 +627,16 @@ class MarketFlow:
         """读取左侧商品列表，返回 [(名称, 点击坐标), ...]
 
         以每个商品项上的"典藏"标签作为锚点（它比商品名更稳定，
-        商品名偶尔会 OCR 失败），点击点取标签上方约 50 像素处（缩略图中心）。
+        商品名偶尔会 OCR 失败），点击点取标签上方约 50 像素（2K 基准）处（缩略图中心）。
         """
         left, top, right, bottom = self._region("goods_list")
         center_x = (left + right) // 2
-        return [(f"商品{i + 1}", (center_x, y - ITEM_TAG_OFFSET_Y))
+        offset_y = self._scale_2k_y(ITEM_TAG_OFFSET_Y)
+        return [(f"商品{i + 1}", (center_x, y - offset_y))
                 for i, y in enumerate(self._list_tag_positions(frame))]
 
     @staticmethod
-    def _scroll_stalled(before, after):
+    def _scroll_stalled(before, after, min_delta: int = SCROLL_MIN_DELTA_PX):
         """判断这次滚动是否"等于没动"（含 OCR 坐标抖动）
 
         不能直接用 `before == after`：OCR 的 y 坐标有 ±1~2px 抖动，实测出现过
@@ -617,13 +648,15 @@ class MarketFlow:
             return False
         if not before:
             return True
-        return max(abs(a - b) for a, b in zip(before, after)) < SCROLL_MIN_DELTA_PX
+        return max(abs(a - b) for a, b in zip(before, after)) < min_delta
 
     def _scroll_list_down(self):
         """向下滚动左侧列表；返回是否还有新内容"""
-        # 先把鼠标停到列表上再截基准图：鼠标从别处移进来会触发悬停高亮 /
-        # 提示文字，这些内容会混进 OCR 结果，让"没滚动"看起来像"滚动了"
-        pydirectinput.moveTo(*LIST_SCROLL_POINT)
+        # 先把鼠标停到当前视口下的商品列表区域，兼容窗口化与任意分辨率
+        gl_left, gl_top, gl_right, gl_bottom = self._region("goods_list")
+        scroll_x = (gl_left + gl_right) // 2
+        scroll_y = int(gl_top + (gl_bottom - gl_top) * 0.72)
+        self._move_cursor(scroll_x, scroll_y)
         time.sleep(0.15)
         before = self._list_tag_positions()
         scroll_wheel(-3)
@@ -632,8 +665,9 @@ class MarketFlow:
 
         self.list_scroll_count += 1
         logger.info(f"[列表滚动] 商品项位置 {before} -> {after}")
+        min_delta = max(6, self._scale_2k_y(SCROLL_MIN_DELTA_PX))
         # 标签位置没变（含 OCR 抖动的"看起来变了 1 像素"）= 列表已经滚不动了
-        if self._scroll_stalled(before, after) or self.list_scroll_count > LIST_SCROLL_LIMIT:
+        if self._scroll_stalled(before, after, min_delta=min_delta) or self.list_scroll_count > LIST_SCROLL_LIMIT:
             self.list_bottom = True
             self._notify("📃 左侧列表已到底")
             return False
@@ -735,12 +769,14 @@ class MarketFlow:
         time.sleep(ACTION_WAIT)
 
     def _checkbox_box(self, label):
-        """由选项文字框推出左侧复选框的像素判定方框"""
+        """由选项文字框推出左侧复选框的像素判定方框（自动按视口分辨率缩放）"""
         _, x1, y1, x2, y2 = label
-        cx = x1 - CHECKBOX_DX
+        dx = self._scale_2k_x(CHECKBOX_DX)
+        half = max(6, self._scale_2k_x(CHECKBOX_HALF))
+        cx = x1 - dx
         cy = (y1 + y2) // 2
-        return (cx - CHECKBOX_HALF, cy - CHECKBOX_HALF,
-                cx + CHECKBOX_HALF, cy + CHECKBOX_HALF)
+        return (cx - half, cy - half,
+                cx + half, cy + half)
 
     def _is_checkbox_checked(self, frame, label):
         """判断该复选框是否已勾选
@@ -786,7 +822,7 @@ class MarketFlow:
             return
 
         _, x1, y1, x2, y2 = label
-        self.ops.click_point_at((x1 - CHECKBOX_DX, (y1 + y2) // 2))
+        self.ops.click_point_at((x1 - self._scale_2k_x(CHECKBOX_DX), (y1 + y2) // 2))
         time.sleep(ACTION_WAIT)
 
         # 点完立即复核：没勾上就再试，避免点空或被其他窗口吃掉了点击
@@ -855,7 +891,7 @@ class MarketFlow:
             return
 
         _, x1, y1, x2, y2 = label
-        self.ops.click_point_at((x1 - CHECKBOX_DX, (y1 + y2) // 2))
+        self.ops.click_point_at((x1 - self._scale_2k_x(CHECKBOX_DX), (y1 + y2) // 2))
         time.sleep(ACTION_WAIT)
 
         # 点完立即复核：没勾上就再试，避免点空或被其他窗口吃掉了点击

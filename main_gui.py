@@ -17,6 +17,34 @@ import logging
 # 设置 PaddleOCR 模型下载国内镜像（加速下载）
 os.environ['PADDLEX_MODEL_URL_PREFIX'] = 'https://paddlepaddle.bj.bcebos.com'
 
+
+def _ensure_ascii_paddlex_cache(base_dir: str):
+    """中文 Windows 用户名会导致底层 Paddle 模型加载 JSON 解析失败，自动回退到纯 ASCII 缓存路径。"""
+    current = os.environ.get("PADDLE_PDX_CACHE_HOME", "").strip()
+    if current and current.isascii():
+        return current
+    home_dir = os.environ.get("USERPROFILE") or os.environ.get("HOME") or os.path.expanduser("~")
+    if home_dir.isascii() and not current:
+        return None
+    candidates = [
+        os.path.join(base_dir, "paddlex_cache"),
+        os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "DeltaForceScript", "paddlex_cache"),
+        os.path.join(os.environ.get("SystemDrive", "C:") + "\\", "DeltaForceCache"),
+    ]
+    for cand in candidates:
+        if not cand.isascii():
+            continue
+        try:
+            os.makedirs(cand, exist_ok=True)
+            os.environ["PADDLE_PDX_CACHE_HOME"] = cand
+            return cand
+        except OSError:
+            continue
+    return None
+
+
+_AUTO_ASCII_CACHE_DIR = _ensure_ascii_paddlex_cache(os.path.dirname(os.path.abspath(__file__)))
+
 from datetime import datetime
 
 try:
@@ -135,7 +163,21 @@ INPUT_MOUSE = 0
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+_INPUT_ORIGIN = (0, 0)
+
+
+def set_input_origin(ox: int, oy: int):
+    """同步当前捕获显示器在虚拟桌面中的原点偏移（主屏为 (0, 0)，副屏时用于修正点击落点）。"""
+    global _INPUT_ORIGIN
+    _INPUT_ORIGIN = (int(ox), int(oy))
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -204,14 +246,27 @@ def _send_mouse_event(flags: int, dx: int = 0, dy: int = 0) -> int:
 
 
 def fast_move(x: int, y: int):
-    """原生 Win32 SendInput 鼠标绝对定位（零多余查询开销）"""
+    """原生 Win32 SendInput 鼠标绝对定位（兼容主屏零开销路径与多显示器虚拟桌面坐标）"""
+    ox, oy = _INPUT_ORIGIN
+    sx = int(x) + ox
+    sy = int(y) + oy
     user32 = ctypes.windll.user32
     sw = max(2, user32.GetSystemMetrics(0))
     sh = max(2, user32.GetSystemMetrics(1))
-    nx = int(round(x * 65535 / (sw - 1)))
-    ny = int(round(y * 65535 / (sh - 1)))
-    if _send_mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny) == 0:
-        pydirectinput.moveTo(int(x), int(y))
+    if 0 <= sx < sw and 0 <= sy < sh:
+        nx = int(round(sx * 65535 / (sw - 1)))
+        ny = int(round(sy * 65535 / (sh - 1)))
+        flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+    else:
+        vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        vw = max(2, user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        vh = max(2, user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        nx = int(round((sx - vx) * 65535 / (vw - 1)))
+        ny = int(round((sy - vy) * 65535 / (vh - 1)))
+        flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+    if _send_mouse_event(flags, nx, ny) == 0:
+        pydirectinput.moveTo(sx, sy)
 
 
 def fast_click(x: int, y: int, hold: float = CLICK_HOLD_SECONDS, move: bool = True):
@@ -696,6 +751,40 @@ class ScriptThread(QThread):
         if self.is_running and not self.is_paused:
             click_point(point)
 
+    def move_point_to(self, point):
+        """将鼠标移动到指定像素点（自动附加副屏虚拟桌面偏移）"""
+        if self.is_running and not self.is_paused:
+            fast_move(int(point[0]), int(point[1]))
+
+    def _sync_capture_origin(self):
+        origin_fn = getattr(self.win_cap, "get_output_origin", None)
+        if callable(origin_fn):
+            ox, oy = origin_fn()
+            set_input_origin(ox, oy)
+
+    def _viewport_for_frame(self, frame=None):
+        self._sync_capture_origin()
+        getter = getattr(self.win_cap, "get_game_viewport", None)
+        if callable(getter):
+            vp = getter(frame)
+            if vp and len(vp) == 4 and vp[2] > 0 and vp[3] > 0:
+                return vp
+        if frame is not None and frame.size > 0:
+            h, w = frame.shape[:2]
+            return (0, 0, w, h)
+        sw, sh = _screen_size()
+        return (0, 0, sw, sh)
+
+    def _rect_in_viewport(self, ratio: tuple, frame=None):
+        vx, vy, vw, vh = self._viewport_for_frame(frame)
+        r0, r1, r2, r3 = ratio
+        return (
+            int(vx + vw * r0),
+            int(vy + vh * r1),
+            int(vx + vw * r2),
+            int(vy + vh * r3),
+        )
+
     def mark_progress(self):
         """标记"有进展"：重置防卡死计时，并清空"连续恢复无效"计数"""
         self._reset_stall_timer()
@@ -856,17 +945,23 @@ class ScriptThread(QThread):
 
     @staticmethod
     def _countdown_text_roi(roi):
-        """排除时间前的独立锁图标，防止它与分钟合并识别成 82分。"""
+        """排除时间前的独立锁图标，防止它与分钟合并识别成 82分（自适应 1080p / 2K / 4K 字号缩放）。"""
         mask = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) > 140
         columns = np.flatnonzero(mask.any(axis=0))
-        gaps = np.flatnonzero(np.diff(columns) > 3)
+        scale = max(1.0, roi.shape[0] / 51.0) if roi.shape[0] > 55 else 1.0
+        min_gap = max(3, int(round(3 * scale)))
+        gaps = np.flatnonzero(np.diff(columns) > min_gap)
         if gaps.size:
             end = columns[gaps[0]]
             rows = np.flatnonzero(mask[:, columns[0]:end + 1].any(axis=1))
-            # shortcut: 此轮已校准的字号下锁图标高15px；改变游戏缩放需重新核对。
-            if 8 <= end - columns[0] < 20 and rows[-1] - rows[0] >= 14:
-                start = max(0, int(columns[gaps[0] + 1]) - 3)
-                roi = cv2.copyMakeBorder(roi[:, start:], 0, 0, 7, 0,
+            min_w = int(round(8 * scale))
+            max_w = int(round(20 * scale))
+            min_h = int(round(14 * scale))
+            if min_w <= end - columns[0] < max_w and rows[-1] - rows[0] >= min_h:
+                margin = int(round(3 * scale))
+                left_pad = int(round(7 * scale))
+                start = max(0, int(columns[gaps[0] + 1]) - margin)
+                roi = cv2.copyMakeBorder(roi[:, start:], 0, 0, left_pad, 0,
                                          cv2.BORDER_CONSTANT, value=roi[0, 0].tolist())
         return roi
 
@@ -1031,7 +1126,7 @@ class ScriptThread(QThread):
         Returns:
             True 表示检测到该页面并已点击"跳过"
         """
-        region = self.selector.get_region("skip") or _rect_from_ratio(SKIP_BUTTON_RECT_RATIO)
+        region = self.selector.get_region("skip") or self._rect_in_viewport(SKIP_BUTTON_RECT_RATIO, frame)
         for content, center in self.ocr_region_boxes(region, frame):
             if "跳过" in content:
                 if self.is_paused or not self.is_running:
@@ -1068,13 +1163,19 @@ class ScriptThread(QThread):
 
         # 恢复了一次又一次都没有进展：不再空转，停下来交给用户处理
         if self.recover_count >= RECOVER_ESCALATE_LIMIT:
+            vp_desc = ""
+            desc_fn = getattr(self.win_cap, "describe_viewport", None)
+            if callable(desc_fn):
+                vp_desc = f"（当前视口：{desc_fn(frame)}）"
             logger.error(
-                f"[防卡死] 连续 {RECOVER_ESCALATE_LIMIT} 次自动恢复均无效，脚本停止")
+                f"[防卡死] 连续 {RECOVER_ESCALATE_LIMIT} 次自动恢复均无效，脚本停止 {vp_desc}")
             self.is_running = False
             self.task_completed.emit()
             self.status_updated.emit(
-                f"🛑 连续 {RECOVER_ESCALATE_LIMIT} 次自动恢复均无效，脚本已停止，"
-                "请手动检查游戏画面后重新点「开始」")
+                f"🛑 连续 {RECOVER_ESCALATE_LIMIT} 次自动恢复均无效，脚本已停止{vp_desc}。"
+                "请确认：1) 游戏设为「无边框窗口」或「窗口」且未被遮挡；"
+                "2) 画面停在「我的关注」（建议勾选仅在我的关注页抢购）或「典藏外观」页；"
+                "3) 点「预览」核对识别框后再点「开始」")
             return
 
         # "获得外观"结果页会完全挡住交易行，优先点掉
@@ -1200,17 +1301,14 @@ class ScriptThread(QThread):
         if frame is None or frame.size == 0:
             self._last_purchase_observation = {"frame": "missing"}
             return "unknown"
-        height, width = frame.shape[:2]
-        title_region = tuple(int(size * ratio) for size, ratio in
-                             zip((width, height, width, height), PURCHASE_TITLE_RECT_RATIO))
-        remaining_region = tuple(int(size * ratio) for size, ratio in
-                                 zip((width, height, width, height), PURCHASE_REMAINING_RECT_RATIO))
+        title_region = self._rect_in_viewport(PURCHASE_TITLE_RECT_RATIO, frame)
+        remaining_region = self._rect_in_viewport(PURCHASE_REMAINING_RECT_RATIO, frame)
         batch = self.ocr_regions_batch([
             ("purchase_title", title_region),
             ("purchase_remaining", remaining_region),
             ("verify", self.selector.get_region("verify")),
             ("follow_count", get_region(self.selector, "follow_count")),
-            ("skip", self.selector.get_region("skip") or _rect_from_ratio(SKIP_BUTTON_RECT_RATIO)),
+            ("skip", self.selector.get_region("skip") or self._rect_in_viewport(SKIP_BUTTON_RECT_RATIO, frame)),
         ], frame)
         self._last_purchase_observation = {
             name: "".join(text for text, *_ in items) for name, items in batch.items()
@@ -1395,7 +1493,7 @@ class ScriptThread(QThread):
         if post_frame is None:
             post_frame = self.capture()
 
-        skip_region = self.selector.get_region("skip") or _rect_from_ratio(SKIP_BUTTON_RECT_RATIO)
+        skip_region = self.selector.get_region("skip") or self._rect_in_viewport(SKIP_BUTTON_RECT_RATIO, post_frame)
         follow_cnt_region = get_region(self.selector, "follow_count")
         now_money = ""
 
@@ -1885,7 +1983,8 @@ def main():
     selector = RegionSelector()
     # 使用绝对路径，避免提权后工作目录变化导致找不到配置文件
     selector.load_regions_from_file(os.path.join(base_dir, "regions_2k.json"))
-    win_cap = WindowCapture(max_buffer_len=2)
+    win_cap = WindowCapture(max_buffer_len=2, auto_detect_window=True)
+    selector.set_viewport_provider(win_cap.get_game_viewport)
 
     # 初始化 OCR（优先使用 models/ 下的本地模型，否则自动下载）
     try:
@@ -1920,7 +2019,9 @@ def main():
     x = screen.x() + min(int(screen.width() * WINDOW_LEFT_RATIO), max(0, screen.width() - frame.width()))
     y = screen.y() + min(int(screen.height() * WINDOW_TOP_RATIO), max(0, screen.height() - frame.height()))
     window.move(x, y)
-    window.add_log("程序已启动")
+    window.add_log("程序已启动（已启用游戏窗口客户区与多分辨率自动适配）")
+    if _AUTO_ASCII_CACHE_DIR:
+        window.add_log(f"已自动启用纯英文模型缓存路径: {_AUTO_ASCII_CACHE_DIR}")
     window.add_log("点击 [开始] 按钮启动监控")
     script_thread = None
 
@@ -1938,6 +2039,13 @@ def main():
         # 获取当前配置
         config = window.get_config()
         window.add_log(f"配置: 购买延迟={config['buy_click_delay']}秒")
+        if hasattr(win_cap, "describe_viewport"):
+            vp_msg = win_cap.describe_viewport()
+            if isinstance(vp_msg, str):
+                window.add_log(f"🖥️ 视口: {vp_msg}")
+        if config.get("auto_compact"):
+            vp = win_cap.get_game_viewport() if hasattr(win_cap, "get_game_viewport") else None
+            window.show_compact(game_viewport=vp if isinstance(vp, tuple) else None)
 
         # 传入配置回调而非快照，运行中修改参数即可生效
         script_thread = ScriptThread(selector, win_cap, ocr, window.get_config)
@@ -1968,7 +2076,18 @@ def main():
         if frame is None or frame.size == 0:
             window.add_log("截图失败，无法预览")
             return
+        if hasattr(win_cap, "describe_viewport"):
+            vp_msg = win_cap.describe_viewport(frame)
+            if isinstance(vp_msg, str):
+                window.add_log(f"👁 预览视口: {vp_msg}")
         preview = frame.copy()
+        if hasattr(win_cap, "get_game_viewport"):
+            vp = win_cap.get_game_viewport(frame)
+            if isinstance(vp, tuple) and len(vp) == 4:
+                vx, vy, vw, vh = vp
+                cv2.rectangle(preview, (vx, vy), (vx + vw, vy + vh), (255, 255, 0), 3)
+                cv2.putText(preview, f"game_viewport ({vw}x{vh})", (max(4, vx + 8), max(24, vy + 28)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
         colors = {
             # ---- 抢购阶段 ----
             "time": (0, 255, 255),

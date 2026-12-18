@@ -107,12 +107,49 @@ def setup_console():
             pass
 
 
+def resolve_ascii_paddlex_cache(base_dir: Path, env: dict) -> str | None:
+    """当系统用户目录含中文等非 ASCII 字符时，为 PaddleX/PaddleOCR 自动分配纯英文缓存目录。"""
+    current = env.get("PADDLE_PDX_CACHE_HOME", "").strip()
+    if current and current.isascii():
+        return current
+    home_ascii = True
+    user_profile = env.get("USERPROFILE") or env.get("HOME") or ""
+    if user_profile:
+        home_ascii = user_profile.isascii()
+    else:
+        try:
+            home_ascii = str(Path.home()).isascii()
+        except Exception:
+            home_ascii = True
+    if home_ascii and not current:
+        return None
+    candidates = [base_dir / "paddlex_cache"]
+    public_dir = env.get("PUBLIC", r"C:\Users\Public")
+    if public_dir:
+        candidates.append(Path(public_dir) / "DeltaForceScript" / "paddlex_cache")
+    sys_drive = env.get("SystemDrive", "C:")
+    candidates.append(Path(sys_drive + "\\") / "DeltaForceCache")
+    for cand in candidates:
+        cand_str = str(cand)
+        if not cand_str.isascii():
+            continue
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand_str
+        except OSError:
+            continue
+    return None
+
+
 def child_env():
     """子进程（pip / 界面）同样按 UTF-8 输出，避免日志乱码"""
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env.pop("PYTHONHOME", None)
     env.pop("PYTHONPATH", None)
+    ascii_cache = resolve_ascii_paddlex_cache(app_dir(), env)
+    if ascii_cache:
+        env["PADDLE_PDX_CACHE_HOME"] = ascii_cache
     bundle = getattr(sys, "_MEIPASS", None)
     if bundle:
         root = Path(bundle).resolve()

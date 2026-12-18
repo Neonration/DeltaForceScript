@@ -7,7 +7,7 @@ $env:PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK = "True"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-v2026.11.29.1：98 项测试通过，其中 `test_purchase_flow.py` 包含 13 个完整流程模拟场景，另有 13 项启动器测试、2 项启动/停止生命周期测试及 11 项小窗与热键测试。
+v2026.12.19.1：106 项测试通过，其中 `test_purchase_flow.py` 包含 13 个完整流程模拟场景，另有 13 项启动器测试、2 项启动/停止生命周期测试、13 项小窗与热键测试及 6 项窗口化/多分辨率/副屏/中文路径兼容测试。
 
 - `test_capture.py`：DXGI 新帧与缓存、画面一致性、断线恢复。
 - `test_countdown.py`：倒计时重同步、锁图标裁剪、缺字、五秒触发和取消。

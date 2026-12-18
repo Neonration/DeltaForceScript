@@ -189,6 +189,34 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(self.window.isMinimized())
         self.assertFalse(self.window.compact_window.isVisible())
 
+    def test_registration_falls_back_to_ctrl_f8_when_f8_is_occupied(self):
+        self.window.close()
+        self.api.RegisterHotKey.reset_mock()
+        self.api.RegisterHotKey.side_effect = [False, True]
+        window = gui_monitor.MonitorWindow()
+        self.addCleanup(window.close)
+        self.assertTrue(window._hotkey_registered)
+        self.assertEqual(self.api.RegisterHotKey.call_count, 2)
+        self.assertEqual(
+            self.api.RegisterHotKey.call_args_list[1].args,
+            (int(window.winId()), gui_monitor.STOP_HOTKEY_ID,
+             gui_monitor.MOD_CONTROL | gui_monitor.MOD_NOREPEAT, gui_monitor.VK_F8),
+        )
+        for label in (window.hotkey_label, window.compact_window.hotkey_label):
+            self.assertIn('Ctrl+F8', label.text())
+            self.assertIn('已启用', label.text())
+
+    def test_compact_default_position_avoids_ocr_regions_and_uses_window_margin(self):
+        self.window.show_compact(game_viewport=(320, 180, 1920, 1080))
+        self.assertEqual(self.window.compact_window.pos(), QPoint(16, 16))
+        self.window.close()
+        window2 = gui_monitor.MonitorWindow()
+        self.addCleanup(window2.close)
+        window2.show_compact(game_viewport=(0, 0, 1920, 1080))
+        pos = window2.compact_window.pos()
+        self.assertGreaterEqual(pos.x(), 400)
+        self.assertEqual(pos.y(), 12)
+
     def test_drag_uses_widget_coordinates_without_moving_the_mouse(self):
         small = self.window.compact_window
         small.move(10, 20)

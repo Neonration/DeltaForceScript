@@ -32,35 +32,40 @@ class RegionSelector:
     可以命名选框并获取(left, top, right, bottom)格式的坐标。
     """
     
-    def __init__(self):
+    BASE_RESOLUTION = (1920, 1080)
+
+    def __init__(self, detect_display: bool = True):
         """初始化区域选择器
         
         Args:
-            output_idx: 输出屏幕索引（多屏幕时指定）
-            device_idx: 设备索引
+            detect_display: 是否立即枚举物理 DXGI 显示器（离线测试可传 False）
         """
         self.output_idx = 0
         self.device_idx = 0
         self.regions: Dict[str, Tuple[int, int, int, int]] = {}
-
-        p_adapters = enum_dxgi_adapters()
+        self.base_size: Tuple[int, int] = self.BASE_RESOLUTION
+        self._viewport_provider = None
         self.devices, self.outputs = [], []
-        for p_adapter in p_adapters:
-            device = Device(p_adapter)
-            p_outputs = device.enum_outputs()
-            if len(p_outputs) != 0:
-                self.devices.append(device)
-                self.outputs.append([Output(p_output) for p_output in p_outputs])
-        
-        # 获取屏幕分辨率
-        outputs = self.outputs[self.device_idx]
-        if self.output_idx >= len(outputs):
-            raise ValueError(f"output_idx {self.output_idx} 超出范围，可用屏幕数: {len(outputs)}")
+        self.screen_width, self.screen_height = self.BASE_RESOLUTION
 
-        output_info = outputs[self.output_idx]
-        self.screen_width = output_info.resolution[0]
-        self.screen_height = output_info.resolution[1]
-        print(f"屏幕 {self.output_idx} 分辨率: {self.screen_width}x{self.screen_height}")
+        if detect_display:
+            p_adapters = enum_dxgi_adapters()
+            for p_adapter in p_adapters:
+                device = Device(p_adapter)
+                p_outputs = device.enum_outputs()
+                if len(p_outputs) != 0:
+                    self.devices.append(device)
+                    self.outputs.append([Output(p_output) for p_output in p_outputs])
+            
+            # 获取屏幕分辨率
+            outputs = self.outputs[self.device_idx]
+            if self.output_idx >= len(outputs):
+                raise ValueError(f"output_idx {self.output_idx} 超出范围，可用屏幕数: {len(outputs)}")
+
+            output_info = outputs[self.output_idx]
+            self.screen_width = output_info.resolution[0]
+            self.screen_height = output_info.resolution[1]
+            print(f"屏幕 {self.output_idx} 分辨率: {self.screen_width}x{self.screen_height}")
 
         # 鼠标状态
         self.drawing = False
@@ -274,24 +279,90 @@ class RegionSelector:
         
         return results
     
-    def get_region(self, name: str) -> Optional[Tuple[int, int, int, int]]:
-        """获取已保存的区域坐标
-        
-        Args:
-            name: 区域名称
-            
-        Returns:
-            (left, top, right, bottom) 坐标，如果不存在则返回None
-        """
+    @classmethod
+    def infer_base_size(cls, regions: Dict[str, Tuple[int, int, int, int]]) -> Tuple[int, int]:
+        """根据区域坐标范围推断标定基准分辨率（内置 regions_2k.json 基准为 1920x1080）。"""
+        if not regions:
+            return cls.BASE_RESOLUTION
+        max_r = max((int(coords[2]) for coords in regions.values() if len(coords) == 4), default=1920)
+        max_b = max((int(coords[3]) for coords in regions.values() if len(coords) == 4), default=1080)
+        if max_r <= 1920 and max_b <= 1080:
+            return (1920, 1080)
+        if max_r <= 2560 and max_b <= 1440:
+            return (2560, 1440)
+        if max_r <= 3840 and max_b <= 2160:
+            return (3840, 2160)
+        return (max(1920, max_r), max(1080, max_b))
+
+    def set_viewport_provider(self, provider):
+        """注入当前游戏视口查询回调 () -> (vx, vy, vw, vh)，实现窗口化及多分辨率自动映射。"""
+        self._viewport_provider = provider
+
+    def get_viewport(self) -> Tuple[int, int, int, int]:
+        """返回当前有效游戏视口 (vx, vy, vw, vh)；未注入回调时返回基准全屏尺寸。"""
+        if callable(self._viewport_provider):
+            vp = self._viewport_provider()
+            if vp and len(vp) == 4 and vp[2] > 0 and vp[3] > 0:
+                return (int(vp[0]), int(vp[1]), int(vp[2]), int(vp[3]))
+        return (0, 0, self.base_size[0], self.base_size[1])
+
+    def _already_calibrated_to_window(self, vx: int, vy: int, vw: int, vh: int) -> bool:
+        """若用户已在高分屏桌面直接用 region_selector 框选过窗口位置，避免二次叠加窗口偏移。"""
+        if self.base_size == self.BASE_RESOLUTION or (vx == 0 and vy == 0) or not self.regions:
+            return False
+        if vw >= self.base_size[0] and vh >= self.base_size[1]:
+            return False
+        tol = 16
+        return all(
+            len(c) == 4
+            and c[0] >= vx - tol and c[1] >= vy - tol
+            and c[2] <= vx + vw + tol and c[3] <= vy + vh + tol
+            for c in self.regions.values()
+        )
+
+    def map_region(self, region: Optional[Tuple[int, int, int, int]],
+                   base_size: Optional[Tuple[int, int]] = None) -> Optional[Tuple[int, int, int, int]]:
+        """将基准分辨率下的区域 (l, t, r, b) 映射到当前游戏视口。"""
+        if not region:
+            return None
+        bw, bh = base_size or self.base_size
+        vx, vy, vw, vh = self.get_viewport()
+        if vx == 0 and vy == 0 and vw == bw and vh == bh:
+            return tuple(region)
+        if base_size is None and self._already_calibrated_to_window(vx, vy, vw, vh):
+            return tuple(region)
+        sx = vw / bw
+        sy = vh / bh
+        l, t, r, b = region
+        return (
+            int(round(vx + l * sx)),
+            int(round(vy + t * sy)),
+            int(round(vx + r * sx)),
+            int(round(vy + b * sy)),
+        )
+
+    def map_ratio(self, ratio: Tuple[float, float, float, float]) -> Tuple[int, int, int, int]:
+        """将相对比例矩形 (r_left, r_top, r_right, r_bottom) 映射到当前游戏视口。"""
+        vx, vy, vw, vh = self.get_viewport()
+        r0, r1, r2, r3 = ratio
+        return (
+            int(round(vx + vw * r0)),
+            int(round(vy + vh * r1)),
+            int(round(vx + vw * r2)),
+            int(round(vy + vh * r3)),
+        )
+
+    def get_raw_region(self, name: str) -> Optional[Tuple[int, int, int, int]]:
+        """获取未做视口缩放的原始标定坐标。"""
         return self.regions.get(name)
+
+    def get_region(self, name: str) -> Optional[Tuple[int, int, int, int]]:
+        """获取映射到当前游戏视口后的区域坐标"""
+        return self.map_region(self.regions.get(name))
     
     def get_all_regions(self) -> Dict[str, Tuple[int, int, int, int]]:
-        """获取所有已保存的区域
-        
-        Returns:
-            字典，键为区域名称，值为坐标
-        """
-        return self.regions.copy()
+        """获取所有映射到当前游戏视口后的区域"""
+        return {name: self.map_region(coords) for name, coords in self.regions.items()}
     
     def save_regions_to_file(self, filepath: str):
         """保存区域配置到文件
@@ -302,6 +373,7 @@ class RegionSelector:
         import json
         with open(filepath, 'w', encoding='utf-8') as f:
             json.dump(self.regions, f, indent=2, ensure_ascii=False)
+        self.base_size = self.infer_base_size(self.regions)
         print(f"✓ 区域配置已保存到: {filepath}")
     
     def load_regions_from_file(self, filepath: str):
@@ -313,9 +385,14 @@ class RegionSelector:
         import json
         with open(filepath, 'r', encoding='utf-8') as f:
             data = json.load(f)
-            # 转换为元组格式
-            self.regions = {name: tuple(coords) for name, coords in data.items()}
-        print(f"✓ 已从文件加载 {len(self.regions)} 个区域配置")
+            # 转换为元组格式（忽略非四元组元数据项）
+            self.regions = {
+                name: tuple(coords)
+                for name, coords in data.items()
+                if not str(name).startswith("_") and isinstance(coords, (list, tuple)) and len(coords) == 4
+            }
+        self.base_size = self.infer_base_size(self.regions)
+        print(f"✓ 已从文件加载 {len(self.regions)} 个区域配置（基准分辨率 {self.base_size[0]}x{self.base_size[1]}）")
 
 if __name__ == "__main__":
     # 示例：选择单个区域

@@ -1,6 +1,6 @@
 # Build the online-bootstrap EXE with a bundled Python runtime.
 # Keep this file ASCII-only for Windows PowerShell 5 compatibility.
-param([switch]$NoInstall, [string]$Version = "2026.11.29.1")
+param([switch]$NoInstall, [string]$Version = "2026.12.19.1")
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"

@@ -1,5 +1,16 @@
 # 变更记录
 
+## v2026.12.19.1 · 窗口化与多分辨率自适应补丁
+
+[版本页](https://github.com/Neonration/DeltaForceScript/releases/tag/v2026.12.19.1) · [Windows 64 位 EXE](https://github.com/Neonration/DeltaForceScript/releases/download/v2026.12.19.1/DeltaForceScript-2026.12.19.1-win64.exe)
+
+- 新增游戏窗口真实渲染客户区自动识别与坐标映射：自动剥离窗口标题栏与边框，无需手改 `regions_2k.json` 即可适配 2K/4K/16:10 屏幕下的 1080p/900p/720p 窗口化模式，以及 1920×1080、2560×1440、3840×2160 无边框窗口；游戏位于副屏时自动切换捕获输出与虚拟桌面鼠标坐标。
+- 购买页标题/倒计时比例锚点、结果页跳过区域、高分屏锁图标裁剪及准备阶段复选框/列表偏移均统一改为相对当前游戏视口自适应缩放；「预览」新增青色 `game_viewport` 视口边框与识别日志。
+- 新增「开始自动小窗」选项（默认开启）：点击「开始」时自动收起为悬浮小窗，并在窗口化留白区或全屏顶部无识别区空白栏停靠，解决大监控面板在 1080p 或窗口化下遮挡购买弹窗与筛选锚点导致连续 5 次自动恢复停止的问题。
+- F8 全局热键被其他软件（如录屏、监控面板或旧实例）占用时，自动回退注册 `Ctrl+F8` 全局停止并在主窗口与小窗同步提示。
+- 系统用户目录（`USERPROFILE`）含中文等非 ASCII 字符时，启动器与主程序自动分配纯英文可写目录作为 `PADDLE_PDX_CACHE_HOME`，避免首次加载 OCR 模型报 JSON 解析错误。
+- 离线回归测试扩展至 **106 项**（新增窗口客户区定位与自身/浏览器窗口排除、2K 桌面内嵌 1080p 游戏窗口购买确认模拟、2K/4K 缩放与锁图标裁剪、副屏切换与虚拟桌面输入、`Ctrl+F8` 热键回退及中文用户目录缓存回退测试）。
+
 ## v2026.11.29.1 · EXE 在线初始化补丁
 
 [版本页](https://github.com/Neonration/DeltaForceScript/releases/tag/v2026.11.29.1) · [Windows 64 位 EXE](https://github.com/Neonration/DeltaForceScript/releases/download/v2026.11.29.1/DeltaForceScript-2026.11.29.1-win64.exe)

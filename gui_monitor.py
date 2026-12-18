@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 STOP_HOTKEY_ID = 0x4DF8
 WM_HOTKEY = 0x0312
+MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
 VK_F8 = 0x77
 
@@ -163,6 +164,7 @@ class MonitorWindow(QMainWindow):
         # 仅在我的关注页抢购：跳过整个准备阶段（不筛选、不自动加关注），
         # 只抢自己关注列表里已有的商品；该模式下不检查价格上限
         self.follow_only = False
+        self.auto_compact = True  # 点击「开始」时自动切换为小悬浮窗，避免主窗口遮挡游戏识别区域
         self.target_season = SEASON_OPTIONS[-1]  # 要抢购的赛季（筛选弹窗里选择），默认最后一项
         self.target_tier = "史诗品阶"          # 要抢购的品阶（四选一）
         self.target_grade = "A"               # 要抢购的成色（所有成色/S/A/B/C 五选一）
@@ -214,8 +216,15 @@ class MonitorWindow(QMainWindow):
         tip_label.setStyleSheet("color: #888888; padding-bottom: 6px;")
         tip_layout = QHBoxLayout()
         tip_layout.addWidget(tip_label, 1)
+        self.auto_compact_checkbox = QCheckBox("开始自动小窗")
+        self.auto_compact_checkbox.setFont(QFont("微软雅黑", 9))
+        self.auto_compact_checkbox.setChecked(self.auto_compact)
+        self.auto_compact_checkbox.setToolTip(
+            "开启后点击「开始」会自动缩为悬浮小窗，避免主面板挡住游戏画面导致连续恢复停止")
+        self.auto_compact_checkbox.stateChanged.connect(self.on_auto_compact_changed)
+        tip_layout.addWidget(self.auto_compact_checkbox)
         self.compact_btn = QPushButton("小窗")
-        self.compact_btn.clicked.connect(self.show_compact)
+        self.compact_btn.clicked.connect(lambda: self.show_compact())
         tip_layout.addWidget(self.compact_btn)
         main_layout.addLayout(tip_layout)
         self.hotkey_label = QLabel()
@@ -745,7 +754,7 @@ class MonitorWindow(QMainWindow):
         small.timer_label.setStyleSheet("color: #C62828;" if urgent else "color: #006878;")
         small.stop_btn.setEnabled(self.is_running)
 
-    def show_compact(self):
+    def show_compact(self, game_viewport=None):
         if self.compact_window is None or self.compact_window.isVisible():
             return
         if self.isMinimized():
@@ -755,7 +764,20 @@ class MonitorWindow(QMainWindow):
         self._sync_compact()
         if not self._compact_positioned:
             available = self.screen().availableGeometry()
-            self.compact_window.move(available.left() + 16, available.top() + 16)
+            cw, ch = self.compact_window.width(), self.compact_window.height()
+            if (game_viewport and len(game_viewport) == 4
+                    and (game_viewport[0] >= cw + 20 or game_viewport[1] >= ch + 20)):
+                # 窗口化游戏左侧或上方有空白桌面区域时，直接停靠在游戏窗口外，彻底零遮挡
+                target_x = available.left() + 16
+                target_y = available.top() + 16
+            else:
+                # 全屏时停在顶部中右空白栏（1080p 下 x=1040..1320, y=12..158），避开全部 35 个 OCR 识别区
+                target_x = available.left() + min(
+                    int(available.width() * 1040 / 1920),
+                    max(16, available.width() - cw - 16),
+                )
+                target_y = available.top() + 12
+            self.compact_window.move(target_x, target_y)
             self._compact_positioned = True
         self.hide()
         self.compact_window.show()  # WA_ShowWithoutActivating keeps the game focused.
@@ -776,9 +798,18 @@ class MonitorWindow(QMainWindow):
             self._hotkey_hwnd = int(self.winId())
             self._hotkey_registered = bool(self._hotkey_user32.RegisterHotKey(
                 self._hotkey_hwnd, STOP_HOTKEY_ID, MOD_NOREPEAT, VK_F8))
-            if not self._hotkey_registered:
-                raise RuntimeError(f"注册失败，可能被其他程序占用（错误 {ctypes.get_last_error()}）")
-            message, color = "F8 全局停止已启用", "#246C36"
+            if self._hotkey_registered:
+                message, color = "F8 全局停止已启用", "#246C36"
+            else:
+                first_err = ctypes.get_last_error()
+                self._hotkey_registered = bool(self._hotkey_user32.RegisterHotKey(
+                    self._hotkey_hwnd, STOP_HOTKEY_ID, MOD_CONTROL | MOD_NOREPEAT, VK_F8))
+                if not self._hotkey_registered:
+                    raise RuntimeError(
+                        f"注册失败，可能被其他程序或已打开的脚本窗口占用（错误 {first_err}）"
+                    )
+                message, color = "F8 被占用，Ctrl+F8 全局停止已启用", "#246C36"
+                self.add_log("ℹ️ F8 热键已被其他程序占用，已自动切换为 Ctrl+F8 全局停止")
         except Exception as exc:
             message, color = "F8 不可用，请点击停止", "#B71C1C"
             self.add_log(f"⚠️ {message}：{exc}")
@@ -904,6 +935,13 @@ class MonitorWindow(QMainWindow):
         self.add_log(f"⚙️ 仅在我的关注页抢购: {status}")
         self.controller.config_changed.emit()
 
+    def on_auto_compact_changed(self, _state):
+        """开始自动小窗 选项变更"""
+        self.auto_compact = self.auto_compact_checkbox.isChecked()
+        status = "启用" if self.auto_compact else "禁用"
+        self.add_log(f"⚙️ 开始自动小窗: {status}")
+        self.controller.config_changed.emit()
+
     def on_market_time_changed(self, _text):
         """市场关闭/开市时间变更"""
         self.market_close_time = self.market_close_edit.text().strip()
@@ -921,7 +959,7 @@ class MonitorWindow(QMainWindow):
             self.verify_interval_spin, self.buy_clicks_spin, self.verify_clicks_spin,
             self.ocr_interval_spin, self.price_limit_spin, self.season_combo,
             self.tier_combo, self.grade_combo, self.stop_count_spin,
-            self.refresh_checkbox, self.follow_only_checkbox,
+            self.refresh_checkbox, self.follow_only_checkbox, self.auto_compact_checkbox,
             self.market_close_edit, self.market_open_edit,
         )
         for w in widgets:
@@ -969,6 +1007,9 @@ class MonitorWindow(QMainWindow):
             if 'follow_only' in cfg:
                 self.follow_only = bool(cfg['follow_only'])
                 self.follow_only_checkbox.setChecked(self.follow_only)
+            if 'auto_compact' in cfg:
+                self.auto_compact = bool(cfg['auto_compact'])
+                self.auto_compact_checkbox.setChecked(self.auto_compact)
             if 'market_close_time' in cfg:
                 self.market_close_time = str(cfg['market_close_time']).strip()
                 self.market_close_edit.setText(self.market_close_time)
@@ -992,6 +1033,7 @@ class MonitorWindow(QMainWindow):
             'price_limit': self.price_limit,
             'click_refresh_enabled': self.click_refresh_enabled,
             'follow_only': self.follow_only,
+            'auto_compact': self.auto_compact,
             'target_season': self.target_season,
             'target_tier': self.target_tier,
             'target_grade': self.target_grade,
